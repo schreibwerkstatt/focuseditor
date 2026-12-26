@@ -12,10 +12,11 @@
 //
 
 import Foundation
-import Combine
+import Observation
 
+@Observable
 @MainActor
-final class AuthStore: ObservableObject {
+final class AuthStore {
 
     /// Keychain-Koordinaten des Device-Tokens.
     private static let keychainService = "ch.schreibwerkstatt.focuseditor.device-token"
@@ -24,12 +25,12 @@ final class AuthStore: ObservableObject {
     enum State: Equatable {
         case unknown      // Startzustand, vor Bootstrap
         case signedOut    // kein gültiges Token → Login nötig
-        case validating   // Login-/Bootstrap-Prüfung läuft
+        case validating   // Login-Prüfung läuft
         case signedIn     // Token vorhanden und (zuletzt) akzeptiert
     }
 
-    @Published private(set) var state: State = .unknown
-    @Published var lastError: String?
+    private(set) var state: State = .unknown
+    var lastError: String?
 
     /// Vorkonfigurierter Client für authentifizierte Requests.
     /// Zieht das Token bei jedem Request frisch aus der Keychain.
@@ -53,25 +54,17 @@ final class AuthStore: ObservableObject {
 
     // MARK: - Lifecycle
 
-    /// Beim App-Start: gespeichertes Token gegen den Server prüfen.
-    /// Bei Netzwerkfehlern bleiben wir optimistisch angemeldet (offline-fähig);
-    /// erst ein echtes 401 beendet die Session.
-    func bootstrap() async {
+    /// Beim App-Start: mit gespeichertem Token sofort angemeldet — Schreiben und
+    /// Sync warten nicht auf den Server (offline liefe die Prüfung sonst bis zu
+    /// 30 s). Die Probe läuft nebenher; ihr 401 geht wie jedes andere über
+    /// `handleUnauthorized`, das den offenen Abschnitt vorher sichert.
+    func bootstrap() {
         guard hasStoredToken else {
             state = .signedOut
             return
         }
-        state = .validating
-        do {
-            try await probe(token: nil)
-            state = .signedIn
-        } catch AuthError.unauthorized {
-            clearToken()
-            state = .signedOut
-        } catch {
-            // Offline o. Ä.: Token behalten, optimistisch angemeldet.
-            state = .signedIn
-        }
+        state = .signedIn
+        Task { try? await probe(token: nil) }
     }
 
     // MARK: - Login
@@ -117,27 +110,29 @@ final class AuthStore: ObservableObject {
 
     // MARK: - Logout / 401
 
-    /// Sichert den offenen Editor-Draft, BEVOR die Session endet. Das Abmelden
-    /// baut die Schreibfläche ab (WebView weg) — ohne Flush gingen die
-    /// Tastenanschläge seit dem letzten Autosave verloren (bis 5 s; aus einem
-    /// Menü heraus feuert auch das `blur` der WebView nicht). AppCore verdrahtet
-    /// das auf `bridge.flushDraftSave`. Lokal, braucht kein Token.
-    var flushBeforeSignOut: (@MainActor () async -> Void)?
+    /// Sichert und schliesst den offenen Abschnitt, BEVOR die Session endet. Das
+    /// Abmelden baut die Schreibfläche ab (WebView weg) — ungesicherte Anschläge
+    /// lägen danach nirgends mehr. `false` = das lokale Sichern schlug fehl.
+    /// AppCore verdrahtet das auf `bridge.closePage()`. Lokal, braucht kein Token.
+    @ObservationIgnored var closeBeforeSignOut: (@MainActor () async -> Bool)?
 
-    /// Manueller Logout: Draft sichern, Token entfernen, lokale Inhalte bleiben
-    /// erhalten. Das Token geht sofort (keine Requests mehr in der Zwischenzeit),
-    /// der Zustandswechsel — der die Schreibfläche abbaut — erst nach dem Flush.
-    func signOut() {
+    /// Abstand der Sicherungsversuche nach einem 401, solange das Sichern scheitert.
+    private static let saveRetryInterval: Duration = .seconds(10)
+
+    /// Manueller Logout: erst sichern, dann Token entfernen; lokale Inhalte
+    /// bleiben erhalten. `false` = das Sichern schlug fehl — die Anmeldung
+    /// besteht weiter, der Text steht unverändert in der Schreibfläche.
+    func signOut() async -> Bool {
+        if let close = closeBeforeSignOut, await !close() { return false }
+        endSession()
+        return true
+    }
+
+    /// Session sofort beenden, ohne zu sichern — nur für Aufrufer, die den
+    /// offenen Abschnitt schon geschlossen haben (Server-Wechsel, Konto-Löschung).
+    func endSession() {
         clearToken()
-        guard let flush = flushBeforeSignOut else {
-            state = .signedOut
-            return
-        }
-        Task { @MainActor in
-            await flush()
-            // Zwischenzeitlich neu angemeldet (anderer Server)? Dann nichts kippen.
-            if !self.hasStoredToken { self.state = .signedOut }
-        }
+        state = .signedOut
     }
 
     /// Reaktion auf ein 401 aus laufendem Betrieb.
@@ -160,12 +155,15 @@ final class AuthStore: ObservableObject {
                                          account: Self.keychainAccount) else { return }
         clearToken()
         lastError = AuthError.unauthorized.errorDescription
-        guard let flush = flushBeforeSignOut else {
-            state = .signedOut
-            return
-        }
         Task { @MainActor in
-            await flush()
+            // Das Token ist tot, der Login-Screen darf aber erst kommen, wenn der
+            // Text sicher liegt: solange das Sichern scheitert, bleibt die
+            // Schreibfläche stehen (das Speicher-Banner warnt) und es wird
+            // erneut versucht. Ein zwischenzeitlicher neuer Login bricht ab.
+            while let close = self.closeBeforeSignOut, await !close() {
+                try? await Task.sleep(for: Self.saveRetryInterval)
+                if self.hasStoredToken || self.state == .signedOut { return }
+            }
             if !self.hasStoredToken { self.state = .signedOut }
         }
     }

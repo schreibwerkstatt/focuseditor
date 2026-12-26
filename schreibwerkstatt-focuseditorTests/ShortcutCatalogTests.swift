@@ -129,7 +129,7 @@ final class ShortcutCatalogTests: XCTestCase {
     /// Jeder Eintrag steht in genau einem Abschnitt und `all` ist vollständig —
     /// ein vergessener Eintrag in `all` fehlt sonst still in der Hilfe.
     func testSectionsPartitionTheCatalog() {
-        let fromSections = ShortcutSection.allCases.flatMap(Shortcuts.inSection).map(\.id)
+        let fromSections = ShortcutSection.allCases.flatMap { Shortcuts.inSection($0) }.map(\.id)
         XCTAssertEqual(Set(fromSections), Set(Shortcuts.all.map(\.id)))
         XCTAssertEqual(fromSections.count, Shortcuts.all.count, "ein Eintrag steht mehrfach in `all`")
         XCTAssertEqual(Set(Shortcuts.all.map(\.id)).count, Shortcuts.all.count, "doppelte id im Katalog")

@@ -54,42 +54,41 @@ struct schreibwerkstatt_focuseditorApp: App {
     /// (der Autosave läuft entprellt — s. AppTerminationGuard.swift).
     @NSApplicationDelegateAdaptor(AppTerminationGuard.self) private var terminationGuard
 
-    @StateObject private var core = AppCore()
-    @StateObject private var windowChrome = WindowChromeController()
-    @StateObject private var appearance = AppearanceController()
-    @StateObject private var focus = FocusController()
-    @StateObject private var typography = TypographyController()
-    @StateObject private var writingStats = WritingStatsStore()
-    @StateObject private var loc = LocalizationController()
+    @State private var core = AppCore()
+    @State private var windowChrome = WindowChromeController()
+    @State private var appearance = AppearanceController()
+    @State private var focus = FocusController()
+    @State private var typography = TypographyController()
+    @State private var writingStats = WritingStatsStore()
+    @State private var loc = LocalizationController()
     // Sparkle nur im DMG-Target — im App-Store-Build (kein `SPARKLE`) übernimmt
     // der Store die Updates, s. Update/UpdaterController.swift.
     #if SPARKLE
-    @StateObject private var updater = UpdaterController()
+    @State private var updater = UpdaterController()
     #endif
     /// Geteilter UI-Zustand zwischen Editor-Host und der im Titelleisten-Accessory
     /// gehosteten Toolbar (Seiten-Picker + Konflikt-Sheet).
-    @StateObject private var toolbarUI = ToolbarUIState()
+    @State private var toolbarUI = ToolbarUIState()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openWindow) private var openWindow
 
     /// Baut die SwiftUI-`AppToolbar` als AppKit-`NSView` für das Titelleisten-
-    /// Accessory. Die App-`@StateObject`s sind hier direkt greifbar und werden
+    /// Accessory. Die App-`@State`-Objekte sind hier direkt greifbar und werden
     /// dem isolierten Hosting-Baum als Environment mitgegeben — über die
     /// SwiftUI↔AppKit-Grenze fließen sie sonst NICHT (anders als im normalen
     /// View-Baum der WindowGroup). `windowChrome` braucht die Toolbar nicht mehr.
     @MainActor
     private func makeToolbarHost() -> NSView {
         let root = AppToolbar()
-            .environmentObject(core.auth)
-            .environmentObject(core.sync)
-            .environmentObject(core.library)
-            .environmentObject(appearance)
-            .environmentObject(focus)
-            .environmentObject(writingStats)
-            .environmentObject(core.writingTime)
-            .environmentObject(core.lektorat)
-            .environmentObject(toolbarUI)
-            .environmentObject(loc)
+            .environment(core.auth)
+            .environment(core.sync)
+            .environment(core.library)
+            .environment(appearance)
+            .environment(focus)
+            .environment(writingStats)
+            .environment(core.writingTime)
+            .environment(core.lektorat)
+            .environment(toolbarUI)
         let host = NSHostingView(rootView: root)
         host.frame = NSRect(x: 0, y: 0, width: 900, height: 50)   // Höhe = AppToolbar.frame(height:)
         host.autoresizingMask = [.width]
@@ -118,22 +117,21 @@ struct schreibwerkstatt_focuseditorApp: App {
         // den zusätzlichen expliziten Eintrag samt ⌘0).
         Window(t("window.mainTitle"), id: Self.mainWindowID) {
             ContentView()
-                .environmentObject(core)
-                .environmentObject(core.auth)
-                .environmentObject(core.sync)
-                .environmentObject(core.library)
-                .environmentObject(core.editorBundle)
-                .environmentObject(core.lektorat)
-                .environmentObject(core.bookExport)
-                .environmentObject(core.pageAdmin)
-                .environmentObject(core.revisions)
-                .environmentObject(windowChrome)
-                .environmentObject(appearance)
-                .environmentObject(focus)
-                .environmentObject(typography)
-                .environmentObject(writingStats)
-                .environmentObject(loc)
-                .environmentObject(toolbarUI)
+                .environment(core)
+                .environment(core.auth)
+                .environment(core.sync)
+                .environment(core.library)
+                .environment(core.editorBundle)
+                .environment(core.lektorat)
+                .environment(core.bookExport)
+                .environment(core.pageAdmin)
+                .environment(core.revisions)
+                .environment(windowChrome)
+                .environment(appearance)
+                .environment(focus)
+                .environment(typography)
+                .environment(writingStats)
+                .environment(toolbarUI)
                 .background(WindowAccessor { window in
                     windowChrome.bind(window, toolbarHost: makeToolbarHost())
                 })
@@ -152,6 +150,7 @@ struct schreibwerkstatt_focuseditorApp: App {
                     // haben (still bei „manuell“/„pausiert“ und ohne Outbox).
                     terminationGuard.flushBeforeQuit = { [core] in
                         await core.bridge.flushDraftSave(timeout: EditorBridge.quitFlushTimeout)
+                        await core.bridge.rescue.restoreAll()
                         await core.sync.pushBeforeQuit()
                     }
                     // Fokus- + Typografie-Controller an die app-weite Bridge
@@ -164,10 +163,9 @@ struct schreibwerkstatt_focuseditorApp: App {
                     await core.bootstrap()
                 }
                 // Nach dem Anmelden den Server-Default der Fokus-Stufe ziehen
-                // (solange lokal nichts gewählt ist). `onReceive` abonniert den
-                // Publisher direkt → greift zuverlässig bei Start-mit-Token UND
-                // frischem Login (der `/config`-Request braucht das Token).
-                .onReceive(core.auth.$state) { state in
+                // (solange lokal nichts gewählt ist). `initial: true`
+                // greift zuverlässig bei Start-mit-Token UND frischem Login (der `/config`-Request braucht das Token).
+                .onChange(of: core.auth.state, initial: true) { _, state in
                     if state == .signedIn {
                         Task {
                             // Falls die Server-URL im Login geändert wurde: Stores
@@ -332,7 +330,6 @@ struct schreibwerkstatt_focuseditorApp: App {
         // Tastaturkürzel-Hilfe als eigenes, einfaches Fenster.
         Window(t("window.shortcutsTitle"), id: Self.shortcutsWindowID) {
             ShortcutsHelpView()
-                .environmentObject(loc)
         }
         .windowResizability(.contentSize)
 
@@ -340,35 +337,35 @@ struct schreibwerkstatt_focuseditorApp: App {
         // automatisch aus der WindowGroup hierher → explizit weiterreichen.
         Settings {
             SettingsView()
-                .environmentObject(core)
-                .environmentObject(core.auth)
-                .environmentObject(core.library)
-                .environmentObject(core.editorBundle)
-                .environmentObject(core.sync)
-                .environmentObject(appearance)
-                .environmentObject(focus)
-                .environmentObject(typography)
-                .environmentObject(writingStats)
-                .environmentObject(loc)
+                .environment(core)
+                .environment(core.auth)
+                .environment(core.library)
+                .environment(core.editorBundle)
+                .environment(core.sync)
+                .environment(appearance)
+                .environment(focus)
+                .environment(typography)
+                .environment(writingStats)
+                .environment(loc)
                 #if SPARKLE
-                .environmentObject(updater)
+                .environment(updater)
                 #endif
         }
     }
 }
 
 /// Ablage-Menü-Befehle: Seiten- und Buch-Navigation (sonst nur in der Toolbar)
-/// auch über die Menüleiste, mit sichtbarem ⌘O. Eigene View mit `@ObservedObject`,
+/// auch über die Menüleiste, mit sichtbarem ⌘O. Eigene View mit eigenen Referenzen,
 /// damit die Buchliste und die „Seite schliessen"-Aktivierung live mitlaufen —
 /// der `@CommandsBuilder` im `App`-Scope bekäme sonst keine Änderungs-Pushes vom
 /// `LibraryStore` (in `AppCore` nur ein `let`).
 private struct PageMenuCommands: View {
-    @ObservedObject var library: LibraryStore
+    let library: LibraryStore
     let sync: SyncEngine
     /// Geteilter UI-Zustand — das Menü schaltet nur Sheets frei, die Arbeit
     /// machen die Dialoge im Editor-Host.
-    @ObservedObject var toolbarUI: ToolbarUIState
-    @ObservedObject var bookExport: BookExportController
+    let toolbarUI: ToolbarUIState
+    let bookExport: BookExportController
     let bridge: EditorBridge
     let revisions: PageRevisionStore
 
@@ -467,7 +464,7 @@ extension PageMenuCommands {
 /// aktiv, solange jemand angemeldet ist. Eigene View, damit die Sperre dem
 /// Auth-Zustand live folgt.
 private struct SignOutMenuItem: View {
-    @ObservedObject var auth: AuthStore
+    let auth: AuthStore
 
     var body: some View {
         Button(t("general.signOut")) { SignOutConfirmation.run(auth) }
@@ -525,7 +522,7 @@ private struct HistoryMenuCommands: View {
 /// Unterstrichen) über die Menüleiste, mit ⌘B/⌘I/⌘U. Die Aktion routet über die
 /// Bridge in die WebView (`document.execCommand`) — dieselbe Wirkung wie die
 /// nativen contenteditable-Shortcuts. Da das Menü das Tastenkürzel VOR der
-/// WebView abfängt, muss die Aktion selbst formatieren. `@ObservedObject library`
+/// WebView abfängt, muss die Aktion selbst formatieren. Die Referenz `library`
 /// nur für die reaktive Sperre, solange keine Seite offen ist.
 ///
 /// Routet wie `HistoryMenuCommands` nach dem First Responder: liegt der Fokus
@@ -534,8 +531,8 @@ private struct HistoryMenuCommands: View {
 /// die letzte Auswahl im Manuskript dahinter und markierte den Abschnitt als
 /// geändert.
 private struct FormatMenuCommands: View {
-    @ObservedObject var library: LibraryStore
-    @ObservedObject var toolbarUI: ToolbarUIState
+    let library: LibraryStore
+    let toolbarUI: ToolbarUIState
     let bridge: EditorBridge
 
     var body: some View {

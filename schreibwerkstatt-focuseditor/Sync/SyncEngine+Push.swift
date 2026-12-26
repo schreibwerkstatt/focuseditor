@@ -40,38 +40,35 @@ extension SyncEngine {
         }
         for entry in entries {
             // Nur Seiten ohne Basis reparieren (idempotent).
-            guard stateStore.state.serverBaseISO[entry.pageId] == nil else { continue }
+            guard let base = try? await store.syncBase(id: entry.pageId), base.iso == nil else { continue }
             // Offener Konflikt → die UI entscheidet, kein erneuter Server-Abruf.
             if conflicts.contains(where: { $0.pageId == entry.pageId }) { continue }
             // Seite ohne Buch → Waise, wird vom Push-Pfad als Konflikt erfasst.
             guard let stored = try? await store.page(id: entry.pageId),
                   stored.bookId != nil else { continue }
             // Server-Stand holen.
-            guard let encodedId = entry.pageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { continue }
             let resp: PushResponse
             do {
-                resp = try await reachableSend {
-                    try await api.send("/content/pages/\(encodedId)",
-                                       method: .GET,
-                                       decode: PushResponse.self)
-                }
+                resp = try await reachableSend { try await pages.fetch(entry.pageId) }
             } catch let AuthError.server(status, _, _) where status == 404 {
                 await recordConflict(pageId: entry.pageId, serverUpdatedAt: nil, serverEditorName: nil)
                 log.notice("Sync-Basis-Reparatur: Seite serverseitig weg (404), als Konflikt erfasst: \(entry.pageId, privacy: .public)")
                 continue
             } catch {
+                if isServerGone { return }
                 continue
             }
             guard !isSuperseded, let html = resp.html else { continue }
             let localBase = entry.baseUpdatedAt ?? stored.baseUpdatedAt
             if let localBase, ISOTime.millis(resp.updated_at) == localBase {
                 // Server seit der Basis der lokalen Änderung unverändert → gefahrlos.
-                await setSyncBase(pageId: entry.pageId, serverUpdatedAt: resp.updated_at, html: html)
+                try? await store.setSyncBase(SyncBase(iso: resp.updated_at, ancestor: html), id: entry.pageId)
                 log.info("Sync-Deadlock repariert (Basis nachgesetzt): \(entry.pageId, privacy: .public)")
             } else {
                 // Server bewegt oder Basis unbekannt → mergen statt überschreiben.
                 log.notice("Sync-Basis-Reparatur: Server-Stand weicht ab → Merge: \(entry.pageId, privacy: .public)")
                 await resolveConflict(entry: entry, conflict: nil)
+                if isServerGone { return }
             }
         }
     }
@@ -88,9 +85,7 @@ extension SyncEngine {
             // erneut als Konflikt zu erfassen. (Prävention: WebAssets.savePage
             // speichert 'default' gar nicht mehr.)
             if entry.pageId == Self.placeholderPageId {
-                // `deletePage` nimmt den Merge-Ancestor als Spalte der Seite mit weg.
                 try await store.deletePage(id: entry.pageId)
-                stateStore.mutate { $0.serverBaseISO[entry.pageId] = nil }
                 clearConflict(pageId: entry.pageId)
                 log.info("Platzhalter-Seite '\(entry.pageId, privacy: .public)' getilgt (kein echter Datensatz)")
                 continue
@@ -103,7 +98,14 @@ extension SyncEngine {
             // Tick überspringen, statt erneut nutzlos zu pushen.
             if let until = lockedUntil[entry.pageId], until > now { continue }
 
-            guard let base = stateStore.state.serverBaseISO[entry.pageId] else {
+            // Eben abgelehnt → noch nicht wieder. Das Problem besteht aber weiter
+            // und gehört in die Status-Anzeige.
+            if isWaitingAfterRejection(entry, now: now) {
+                runIssues += 1
+                continue
+            }
+
+            guard let base = try await store.serverBaseISO(id: entry.pageId) else {
                 // Keine Server-Basis → PUT kann nur updaten, nicht anlegen
                 // (Anlegen wäre POST /content/pages). Zwei Fälle unterscheiden:
                 //   • Seite HAT ein Buch → sie ist nur noch nicht gepullt; der
@@ -136,17 +138,19 @@ extension SyncEngine {
                 // Stale-Write → 3-Wege-Block-Merge versuchen, sonst Konflikt erfassen.
                 let c = body.flatMap { try? APIClient.makeDecoder().decode(ConflictBody.self, from: $0) }
                 await resolveConflict(entry: entry, conflict: c)
+                if isServerGone { return }
             } catch let AuthError.server(status, _, body) where status == 423 {
                 // Seite serverseitig gesperrt (Lektorat) — später erneut versuchen,
                 // aber mit Backoff: bis zum Ablauf der Frist überspringt der Push
                 // diese Seite (kein Dauer-PUT bei langem Lock). Lokaler Stand bleibt.
-                // Das genaue Lock-Ende aus dem 423-Body übernehmen, falls vorhanden
-                // (langer Lektorats-Lock → keine nutzlosen 60-s-Re-Versuche/Log-Spam);
-                // sonst auf den festen Backoff zurückfallen.
+                // Das Lock-Ende aus dem 423-Body gilt nur als Obergrenze: die Sperre
+                // läuft bis zu 30 min, wird meist aber viel früher freigegeben —
+                // darum spätestens nach `lockRecheck` nachsehen. ⌘S prüft sofort
+                // (`syncNow(manual:)` leert `lockedUntil`).
                 let lock = body.flatMap { try? APIClient.makeDecoder().decode(LockBody.self, from: $0) }
                 let until: Date
                 if let expISO = lock?.expires_at, let exp = ISOTime.date(expISO), exp > now {
-                    until = exp
+                    until = min(exp, now.addingTimeInterval(lockRecheck))
                 } else {
                     until = now.addingTimeInterval(lockBackoff)
                 }
@@ -159,7 +163,7 @@ extension SyncEngine {
                 // immer überspringen (Sackgasse). Darum als sichtbaren Konflikt
                 // erfassen, damit der Nutzer es bemerkt; der Konflikt-Guard oben
                 // verhindert zugleich nutzlose Re-Pushes.
-                stateStore.mutate { $0.serverBaseISO[entry.pageId] = nil }
+                try await store.clearServerBaseISO(id: entry.pageId)
                 await recordConflict(pageId: entry.pageId, serverUpdatedAt: nil, serverEditorName: nil)
                 log.notice("Seite serverseitig nicht gefunden (404), als Konflikt erfasst: \(entry.pageId, privacy: .public)")
             } catch AuthError.unauthorized {
@@ -168,14 +172,16 @@ extension SyncEngine {
             } catch SyncSuperseded.serverSwitch {
                 throw SyncSuperseded.serverSwitch
             } catch {
-                // Netzfehler/Timeout o. Ä. → nur diesen Eintrag überspringen, die
-                // restliche Outbox nicht blockieren. Nächster Tick versucht erneut.
-                // Ein Transport-Fehler ist Alltag (offline), ein Server-Fehler
-                // (5xx, 413 …) dagegen ein Problem, das sich nicht von selbst
-                // löst — der zählt für die Status-Anzeige.
-                if case AuthError.server = error { runIssues += 1 }
+                // Nur diesen Eintrag überspringen, die restliche Outbox nicht
+                // blockieren. Ein Transport-Fehler ist Alltag (offline), ein
+                // Server-Fehler (5xx, 413 …) dagegen ein Problem, das sich nicht
+                // von selbst löst — der zählt für die Status-Anzeige und wird
+                // mit wachsendem Abstand wiederholt.
+                if case AuthError.server = error {
+                    noteRejection(entry)
+                }
                 log.error("Push fehlgeschlagen \(entry.pageId, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                continue
+                if isServerGone { return }
             }
         }
     }
@@ -195,12 +201,7 @@ extension SyncEngine {
         let req = PushRequest(html: sent.html, expected_updated_at: base,
                               save_id: sent.saveId, own_save_ids: sent.ownSaveIdsForPush)
         do {
-            let resp = try await reachableSend {
-                try await api.send("/content/pages/\(sent.pageId)",
-                                   method: .PUT,
-                                   body: req,
-                                   decode: PushResponse.self)
-            }
+            let resp = try await reachableSend { try await pages.update(sent.pageId, req) }
             return (sent, resp)
         } catch {
             if case let AuthError.server(status, _, _) = error, (400..<500).contains(status) {
@@ -217,34 +218,11 @@ extension SyncEngine {
         if let match = resp.save_match {
             log.info("Push per Save-Kennung erkannt (\(match, privacy: .public)): \(entry.pageId, privacy: .public)")
         }
-        // ERST Outbox atomar quittieren, DANN die Basis vorrücken — und nur,
-        // wenn wirklich quittiert wurde. Hat der Nutzer WÄHREND des PUT erneut
-        // gespeichert, trägt der neue Outbox-Eintrag eine andere Basis; die
-        // Basis dann NICHT auf diesen überholten Push-Stand vorrücken (sonst
-        // pushte der nächste Tick das neue HTML gegen eine Basis, die nicht zu
-        // seinem Inhalt passt). Datenverlust-Schutz (s. markPushed-Vertrag).
-        let quittiert = try await store.markPushed(
-            id: entry.pageId,
-            queuedAt: entry.queuedAt,
-            serverUpdatedAtMillis: ISOTime.millis(resp.updated_at) ?? entry.queuedAt)
-        // Merge-Ancestor = gerade gepushtes HTML (nun der Server-Stand).
-        try? await store.setServerBaseHtml(entry.html, id: entry.pageId)
-        stateStore.mutate {
-            $0.serverBaseISO[entry.pageId] = resp.updated_at   // exakte Server-ISO
-        }
-        // Erfolgreicher Push → eine etwaige Lock-Backoff-Frist aufheben.
+        let acknowledged = try await store.markPushed(
+            entry, stamp: ISOTime.stamp(resp.updated_at, fallback: entry.queuedAt))
         lockedUntil[entry.pageId] = nil
-        if !quittiert {
-            // Zwischenzeitlicher Save → der neue Outbox-Eintrag bleibt und geht
-            // beim nächsten Tick raus. Die Basis trotzdem vorrücken (oben): der Server
-            // hält jetzt GENAU `entry.html` unter `resp.updated_at`, und der neue
-            // Eintrag ist eine Fortschreibung desselben Editor-Stands. Bliebe die
-            // alte Basis stehen, liefe der nächste Push in ein 409 gegen den
-            // eigenen Text und der Merge meldete eine Kollision (alle drei
-            // Fassungen des Absatzes verschieden) — Konflikt-Modal gegen sich
-            // selbst, bei „Server übernehmen" mit Verlust der jüngsten Zeichen.
-            // Die bestätigten Kennungen hat der Nachfolger geerbt → dort streichen.
-            try? await store.forgetSaveIds(entry.sentUnconfirmedIds, pageId: entry.pageId)
+        rejectedPushes[entry.pageId] = nil
+        if !acknowledged {
             log.info("Push nicht quittiert (Save während PUT), Basis vorgerückt: \(entry.pageId, privacy: .public)")
         }
     }
@@ -256,16 +234,16 @@ extension SyncEngine {
     /// (`serverMergeFallback`). Verwirft NIE lokale Inhalte.
     func resolveConflict(entry: OutboxEntry, conflict c: ConflictBody?) async {
         let pid = entry.pageId
-        // Merge-Ancestor der Seite (Spalte im Store; `nil` = keiner bekannt → der
-        // Merge kann nur 2-Wege und landet in der Konflikt-UI).
-        let base = (try? await store.serverBaseHtml(id: pid)) ?? nil
+        // Ohne Ancestor kann der Merge nur 2-Wege und landet in der Konflikt-UI.
+        let known = (try? await store.syncBase(id: pid)) ?? SyncBase()
+        let base = known.ancestor
 
         // Weder WebView-Merge (kein Editor) noch Server-Merge (kein Ancestor bzw.
         // keine Basis) möglich → echter Konflikt für die UI, ohne Roundtrip.
         // Ausser es gibt eigene unbestätigte Pushs: dann erst nachsehen, ob der
         // Server-Stand einer davon ist (Sicherheitsnetz unten, braucht keinen Editor).
         if editor == nil && entry.sentUnconfirmedIds.isEmpty
-            && (base == nil || stateStore.state.serverBaseISO[pid] == nil) {
+            && (base == nil || known.iso == nil) {
             await recordConflict(pageId: pid,
                                  serverUpdatedAt: c?.server_updated_at,
                                  serverEditorName: c?.server_editor_name)
@@ -279,11 +257,7 @@ extension SyncEngine {
         // Outbox ohne Konflikt-Flag, der nächste Push-Tick versucht es erneut.
         let serverPage: PushResponse
         do {
-            serverPage = try await reachableSend {
-                try await api.send("/content/pages/\(pid)",
-                                   method: .GET,
-                                   decode: PushResponse.self)
-            }
+            serverPage = try await reachableSend { try await pages.fetch(pid) }
         } catch {
             log.notice("Konflikt-Merge für \(pid, privacy: .public) verschoben: \(error.localizedDescription, privacy: .public)")
             return
@@ -306,7 +280,7 @@ extension SyncEngine {
 
         let serverHtml = serverPage.html ?? ""
         guard let editor else {
-            await serverMergeFallback(entry: entry, base: base, conflict: c,
+            await serverMergeFallback(entry: entry, base: known, conflict: c,
                                       serverPage: serverPage, reason: "kein Editor")
             return
         }
@@ -314,14 +288,18 @@ extension SyncEngine {
         do {
             outcome = try await editor.merge3(base: base, local: entry.html, server: serverHtml)
         } catch {
+            guard !isSuperseded else { return }
             // Ursache mitloggen: ein JS-Fehler im Merge (WebKit legt die Exception-
             // Meldung in den userInfo) sieht sonst genauso aus wie „kein Editor".
             let detail = (error as NSError).userInfo["WKJavaScriptExceptionMessage"] as? String
                 ?? error.localizedDescription
-            await serverMergeFallback(entry: entry, base: base, conflict: c,
+            await serverMergeFallback(entry: entry, base: known, conflict: c,
                                       serverPage: serverPage, reason: "Block-Merge nicht verfügbar: \(detail)")
             return
         }
+
+        // Serverwechsel während des Merges → nichts dem neuen Server zuordnen.
+        guard !isSuperseded else { return }
 
         guard outcome.conflictCount == 0 else {
             // Echte Block-Kollision → Konflikt-Modal des Editors.
@@ -335,18 +313,14 @@ extension SyncEngine {
         // Kollisionsfrei: gemergtes HTML mit der neuen Server-Basis erneut pushen.
         let req = PushRequest(html: outcome.merged, expected_updated_at: serverPage.updated_at)
         do {
-            let resp = try await reachableSend {
-                try await api.send("/content/pages/\(pid)",
-                                   method: .PUT,
-                                   body: req,
-                                   decode: PushResponse.self)
-            }
+            let resp = try await reachableSend { try await pages.update(pid, req) }
             guard !isSuperseded else { return }
             await adoptMergedPush(entry: entry, mergedHtml: outcome.merged, resp: resp)
             log.info("Auto-Merge gepusht: \(pid, privacy: .public)")
         } catch let AuthError.server(status, _, _) where status == 409 {
             await noteAutoMergeRace(pageId: pid, serverPage: serverPage, conflict: c)
         } catch {
+            if case AuthError.server = error { noteRejection(entry) }
             log.error("Auto-Merge-Push fehlgeschlagen \(pid, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -359,24 +333,32 @@ extension SyncEngine {
     /// dem gemergten `html`; echte Block-Kollision → 409, Konflikt-UI wie bisher.
     /// Ohne Ancestor bleibt nur die Konflikt-UI. Ein transienter Fehler setzt
     /// keinen klebrigen Konflikt — der nächste Tick läuft erneut hierher.
-    private func serverMergeFallback(entry: OutboxEntry, base: String?, conflict c: ConflictBody?,
+    private func serverMergeFallback(entry: OutboxEntry, base: SyncBase, conflict c: ConflictBody?,
                                      serverPage: PushResponse, reason: String) async {
         let pid = entry.pageId
-        guard let base, let oldISO = stateStore.state.serverBaseISO[pid] else {
+        guard let ancestor = base.ancestor, let oldISO = base.iso else {
             await recordConflict(pageId: pid,
                                  serverUpdatedAt: serverPage.updated_at,
                                  serverEditorName: c?.server_editor_name)
             log.notice("Konflikt \(pid, privacy: .public): \(reason, privacy: .public), kein Ancestor für den Server-Merge")
             return
         }
-        let req = PushRequest(html: entry.html, expected_updated_at: oldISO, base_html: base)
+        // Doppelte Block-IDs (WebKit klont sie beim Enter) hält der Merge für EINEN
+        // Block und verlöre die übrigen Absätze still. In der WebView räumt
+        // `_alignBlockIds` das vorher auf, der Server erst ab api 19 → sonst Konflikt-UI.
+        if BlockIDs.hasDuplicates(entry.html) || BlockIDs.hasDuplicates(ancestor),
+           await !serverAlignsBlockIds() {
+            guard !isSuperseded else { return }
+            await recordConflict(pageId: pid,
+                                 serverUpdatedAt: serverPage.updated_at,
+                                 serverEditorName: c?.server_editor_name)
+            log.notice("Konflikt \(pid, privacy: .public): \(reason, privacy: .public), doppelte Block-IDs")
+            return
+        }
+        guard !isSuperseded else { return }
+        let req = PushRequest(html: entry.html, expected_updated_at: oldISO, base_html: ancestor)
         do {
-            let resp = try await reachableSend {
-                try await api.send("/content/pages/\(pid)",
-                                   method: .PUT,
-                                   body: req,
-                                   decode: PushResponse.self)
-            }
+            let resp = try await reachableSend { try await pages.update(pid, req) }
             guard !isSuperseded else { return }
             await adoptMergedPush(entry: entry, mergedHtml: resp.html ?? entry.html, resp: resp)
             log.info("Server-Merge übernommen (\(reason, privacy: .public)): \(pid, privacy: .public)")
@@ -395,8 +377,15 @@ extension SyncEngine {
                 await noteAutoMergeRace(pageId: pid, serverPage: serverPage, conflict: c)
             }
         } catch {
+            if case AuthError.server = error { noteRejection(entry) }
             log.error("Server-Merge-Push fehlgeschlagen \(pid, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    /// Macht der Server-Merge doppelte Block-IDs selbst eindeutig? Ohne Antwort: nein.
+    private func serverAlignsBlockIds() async -> Bool {
+        let config = try? await api.send("/config", decode: ConfigDTO.self)
+        return (config?.clientContract?.api ?? 0) >= 19
     }
 
     /// Merge-Push verlor das Rennen (erneut 409 ohne Block-Kollision). Begrenzt
@@ -422,42 +411,29 @@ extension SyncEngine {
     /// WebView oder auf dem Server): Seitenzeile + Outbox, Basis, offene Seite.
     private func adoptMergedPush(entry: OutboxEntry, mergedHtml: String, resp: PushResponse) async {
         let pid = entry.pageId
-        let ms = ISOTime.millis(resp.updated_at) ?? entry.queuedAt
-        let previous = await baseSnapshot(pid)
-        // Gemergten Stand lokal übernehmen + Outbox quittieren in EINER
-        // Transaktion — und nur, wenn der Outbox-Eintrag seit dem Lesen
-        // unverändert ist. Früher wurde die Seitenzeile VOR dieser Prüfung
-        // überschrieben: kam während des Merge ein Save, stand im Spiegel das
-        // Merge-Ergebnis ohne die jüngsten Zeichen, und das nächste Öffnen der
-        // Seite lud genau diesen Stand. Schlägt der Write fehl, Basis NICHT
-        // vorrücken: der nächste Tick merged idempotent erneut.
-        let quittiert: Bool
+        // Lehnt der Editor den Reload unten ab (inzwischen getippt), schreibt sein
+        // DOM `entry.html` fort — das wird dann der Ancestor, die ISO-Basis bleibt
+        // alt. Mit dem ÄLTEREN Ancestor sähe der nächste Merge den eigenen, schon
+        // gepushten Text als fremde Änderung: Konflikt gegen sich selbst.
+        let previous = SyncBase(iso: try? await store.serverBaseISO(id: pid), ancestor: entry.html)
+        let stamp = ISOTime.stamp(resp.updated_at, fallback: entry.queuedAt)
         do {
-            quittiert = try await store.applyMergedPush(id: pid, html: mergedHtml,
-                                                        queuedAt: entry.queuedAt,
-                                                        serverUpdatedAtMillis: ms)
+            // Schlägt der Write fehl, bleibt auch die Basis alt: der nächste Tick
+            // merged idempotent erneut.
+            guard try await store.applyMergedPush(entry, html: mergedHtml, stamp: stamp) else {
+                log.notice("Auto-Merge: Save während PUT — Ancestor fortgeschrieben, Retry: \(pid, privacy: .public)")
+                return
+            }
         } catch {
-            log.error("Auto-Merge lokal persistieren fehlgeschlagen \(pid, privacy: .public): \(error.localizedDescription, privacy: .public) — Basis nicht vorgerückt, Retry beim nächsten Tick")
-            return
-        }
-        guard quittiert else {
-            // Save während des Merge-PUT → Seitenzeile + neuer Outbox-Eintrag
-            // bleiben unangetastet. Der neue Eintrag schreibt `entry.html` fort,
-            // nicht das Merge-Ergebnis — darum wird `entry.html` sein Ancestor,
-            // während die ISO-Basis bewusst ALT bleibt: der nächste Push läuft
-            // so in ein 409 und merged nur noch die jüngsten Zeichen gegen den
-            // (bereits gemergten) Server-Stand, statt ihn zu überschreiben.
-            try? await store.setServerBaseHtml(entry.html, id: pid)
-            log.notice("Auto-Merge: Save während PUT — Ancestor fortgeschrieben, Retry: \(pid, privacy: .public)")
+            log.error("Auto-Merge lokal persistieren fehlgeschlagen \(pid, privacy: .public): \(error.localizedDescription, privacy: .public) — Retry beim nächsten Tick")
             return
         }
         autoMergeRe409[pid] = nil   // erfolgreich konvergiert → Re-Zähler zurücksetzen
-        try? await store.setServerBaseHtml(mergedHtml, id: pid)
-        stateStore.mutate { $0.serverBaseISO[pid] = resp.updated_at }
+        rejectedPushes[pid] = nil
         clearConflict(pageId: pid)
         // Offene, saubere Seite still mit dem Merge-Ergebnis aktualisieren
         // (lehnt der Editor ab, wird die Basis zurückgedreht).
-        await reloadOpenPageOrRevertBase(pid, html: mergedHtml, ms: ms, previous: previous)
+        await reloadOpenPageOrRevertBase(pid, html: mergedHtml, ms: stamp.millis, previous: previous)
     }
 
     /// Sicherheitsnetz-Push aus `resolveConflict`: der Server hält einen eigenen

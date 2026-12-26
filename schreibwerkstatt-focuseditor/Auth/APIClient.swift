@@ -43,9 +43,8 @@ final class APIClient {
     }
 
     /// Eigene Session mit endlichem Request-Timeout. Default-`URLSession.shared`
-    /// wartet bis zu 60 s je Request — ein hängender Sync-Pull würde den
-    /// `isRunning`-Lock der SyncEngine so lange halten und alle Folge-Ticks
-    /// blockieren. `timeoutIntervalForRequest` greift pro Datenpaket, große
+    /// wartet bis zu 60 s je Request — ein hängender Sync-Pull hielte so lange
+    /// alle Folge-Ticks auf. `timeoutIntervalForRequest` greift pro Datenpaket, große
     /// Downloads (Editor-Bundle-ZIP) bleiben also unbeschränkt, solange Daten
     /// fließen.
     static func makeSession() -> URLSession {
@@ -61,7 +60,17 @@ final class APIClient {
         cfg.httpShouldSetCookies = false
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpCookieStorage = nil
+        // Kein HTTP-Cache: er legte Seitentexte im Klartext in `Caches/…/Cache.db`
+        // ab, an Spiegel und Purge vorbei. Konditional fragt nur das Editor-Bundle,
+        // und das führt seine ETag selbst.
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg)
+    }
+
+    /// Leert den HTTP-Cache, den frühere Versionen gefüllt haben.
+    static func removeLegacyResponseCache() {
+        URLCache.shared.removeAllCachedResponses()
     }
 
     enum Method: String {
@@ -133,18 +142,9 @@ final class APIClient {
                            method: Method,
                            body: Encodable? = nil) async throws -> (status: Int, data: Data) {
         let request = try buildRequest(path, method: method, body: body)
-        let (http, data) = try await perform(request)
-
-        switch http.statusCode {
-        case 401:
-            onUnauthorized?(Self.bearerToken(of: request))
-            throw AuthError.unauthorized
-        case 500...599:
-            throw serverError(http, data)
-        default:
-            // 2xx und fachliche 4xx (z. B. 404/413) reicht der Aufrufer aus.
-            return (http.statusCode, data)
-        }
+        // 2xx und fachliche 4xx (z. B. 404/413) reicht der Aufrufer aus.
+        let (http, data) = try await perform(request) { $0 < 500 }
+        return (http.statusCode, data)
     }
 
     /// Ergebnis eines Roh-GET ohne JSON-Decode (für Nicht-JSON-Ressourcen wie
@@ -166,20 +166,11 @@ final class APIClient {
         // optionaler `If-None-Match`.
         let request = try buildRequest(path, method: .GET, acceptJSON: false,
                                        ifNoneMatch: etag, extraHeaders: headers)
-        let (http, data) = try await perform(request)
-
+        let (http, data) = try await perform(request) { $0 == 304 || Self.isSuccess($0) }
         let responseETag = http.value(forHTTPHeaderField: "ETag")
-        switch http.statusCode {
-        case 304:
-            return RawResponse(notModified: true, data: Data(), etag: responseETag ?? etag)
-        case 200...299:
-            return RawResponse(notModified: false, data: data, etag: responseETag)
-        case 401:
-            onUnauthorized?(Self.bearerToken(of: request))
-            throw AuthError.unauthorized
-        default:
-            throw serverError(http, data)
-        }
+        return http.statusCode == 304
+            ? RawResponse(notModified: true, data: Data(), etag: responseETag ?? etag)
+            : RawResponse(notModified: false, data: data, etag: responseETag)
     }
 
     /// Kern: baut den Request, prüft Statuscodes, mappt Fehler.
@@ -190,17 +181,7 @@ final class APIClient {
         overrideToken: String?
     ) async throws -> Data {
         let request = try buildRequest(path, method: method, body: body, overrideToken: overrideToken)
-        let (http, data) = try await perform(request)
-
-        switch http.statusCode {
-        case 200...299:
-            return data
-        case 401:
-            onUnauthorized?(Self.bearerToken(of: request))
-            throw AuthError.unauthorized
-        default:
-            throw serverError(http, data)
-        }
+        return try await perform(request, accepting: Self.isSuccess).1
     }
 
     // MARK: - Gemeinsame Request-Bausteine
@@ -262,8 +243,10 @@ final class APIClient {
 
     /// Führt den Request aus und liefert `HTTPURLResponse` + Body. Mappt
     /// Transport-Fehler auf `AuthError.network`, eine Nicht-HTTP-Antwort auf
-    /// `AuthError.server(status: -1, …)`. Statuscode-Deutung bleibt beim Aufrufer.
-    private func perform(_ request: URLRequest) async throws -> (HTTPURLResponse, Data) {
+    /// `AuthError.server(status: -1, …)`. 401 meldet `onUnauthorized` und wirft,
+    /// jeder Status ausserhalb von `accepting` wirft `AuthError.server`.
+    private func perform(_ request: URLRequest,
+                         accepting: (Int) -> Bool) async throws -> (HTTPURLResponse, Data) {
         let data: Data
         let response: URLResponse
         do {
@@ -274,8 +257,15 @@ final class APIClient {
         guard let http = response as? HTTPURLResponse else {
             throw AuthError.server(status: -1, code: nil, body: nil)
         }
+        if http.statusCode == 401 {
+            onUnauthorized?(Self.bearerToken(of: request))
+            throw AuthError.unauthorized
+        }
+        guard accepting(http.statusCode) else { throw serverError(http, data) }
         return (http, data)
     }
+
+    private static func isSuccess(_ status: Int) -> Bool { (200...299).contains(status) }
 
     /// Einheitlicher Server-Fehler aus Status + Body (dekodiert `error_code`).
     private func serverError(_ http: HTTPURLResponse, _ data: Data) -> AuthError {

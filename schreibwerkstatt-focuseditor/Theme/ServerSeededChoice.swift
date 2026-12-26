@@ -44,7 +44,7 @@ final class ServerSeededChoice {
         UserDefaults.standard.set(value, forKey: storageKey)
     }
 
-    /// Spielt einen Server-Wert ein. `apply` setzt die `@Published`-Eigenschaft
+    /// Spielt einen Server-Wert ein. `apply` setzt die beobachtete Eigenschaft
     /// wie gewohnt (UI aktualisiert sich, der Wert wird live weitergereicht) —
     /// nur die Persistenz bleibt aus.
     func seed(_ apply: () -> Void) {

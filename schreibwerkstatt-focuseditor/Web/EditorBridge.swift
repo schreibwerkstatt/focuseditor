@@ -65,6 +65,10 @@ final class EditorBridge: NSObject, WKScriptMessageHandlerWithReply, EditorCoord
     /// melden die Proxy-Ops „deaktiviert".
     let api: APIClient?
 
+    /// Notablage für Text, den der Editor beim Verlassen eines Abschnitts nicht
+    /// sichern konnte (`saveFailed`-Op).
+    let rescue: TextRescue
+
     /// Diagnose-Logger (auch der Kanal für die `log`-Op der WebView).
     let log = AppLog.bridge
 
@@ -79,6 +83,9 @@ final class EditorBridge: NSObject, WKScriptMessageHandlerWithReply, EditorCoord
     /// statt die Prüfung fälschlich abzuschalten.
     var ltConfig: (enabled: Bool, debounceMs: Int)?
 
+    /// Laufender `/config`-Abruf (s. `serverConfig`).
+    var configRequest: Task<ConfigDTO, Error>?
+
     /// Hat der verzögerte Spellcheck-Nachzieh-Versuch in dieser Server-Sitzung
     /// schon stattgefunden? Verhindert, dass jeder erfolgreiche Sync-Tick die
     /// JS-Fn erneut anstösst, sobald sie einmal angeboten wurde. Sitzungs-lokal;
@@ -92,6 +99,11 @@ final class EditorBridge: NSObject, WKScriptMessageHandlerWithReply, EditorCoord
 
     func markPageDeleted(_ pageId: String) {
         deletedPageIds.insert(pageId)
+    }
+
+    /// Das Löschen schlug fehl → die Seite lebt weiter und nimmt wieder Saves an.
+    func unmarkPageDeleted(_ pageId: String) {
+        deletedPageIds.remove(pageId)
     }
 
     /// Beim Umhängen auf einen anderen Server-Spiegel leeren: Seiten-IDs gelten
@@ -153,6 +165,9 @@ final class EditorBridge: NSObject, WKScriptMessageHandlerWithReply, EditorCoord
     /// Eingabe (Seitenwechsel, stiller Server-Refresh): die gehen in die
     /// Live-Anzeige, aber nicht in „heute geschrieben".
     var onStats: ((String?, Int, Int, Bool) -> Void)?
+    /// Der Editor hat das Öffnen einer Seite abgelehnt (angefragte Seite, Grund);
+    /// offen bleibt `openPageId`. Gesetzt vom `LibraryStore`.
+    var onOpenRefused: ((String, OpenRefusal) -> Void)?
     /// Nutzer-Tippaktivität (`reportStats`-Meldungen aus echter Eingabe). Vom `onStats`
     /// bewusst GETRENNT, damit der `WritingStatsStore` seinen `onStats`-Slot behält.
     /// Treibt die Idle-Erkennung im `WritingTimeTracker` (Schreibzeit pausiert bei
@@ -177,16 +192,6 @@ final class EditorBridge: NSObject, WKScriptMessageHandlerWithReply, EditorCoord
     /// sichtbaren Hinweis mit dem Rückweg ⌘⇧Z (gesetzt von `AppCore` →
     /// `LibraryStore`). Inhalte werden nie angetastet.
     var onHistoryEdit: ((Bool, Int) -> Void)?
-    /// Sync-Basis für eine Seite setzen (pageId, serverUpdatedAt, serverHtml).
-    /// Wird von `fetchAndMirror` aufgerufen, wenn es eine Seite vom Server holt.
-    /// Das serverHtml wird direkt übergeben (nicht aus dem Store gelesen), weil
-    /// bei `applied == false` (Outbox blockiert) der Store das lokale HTML hält,
-    /// nicht das Server-HTML — der Merge-Ancestor muss aber der Server-Stand sein.
-    /// Verhindert den Deadlock: ohne Basis würde der Push die Seite ewig
-    /// überspringen, während der Pull sie ebenfalls überspringt (Outbox-Eintrag).
-    /// Gesetzt von `AppCore` → `SyncEngine.setSyncBase`.
-    var onSetSyncBase: ((String, String, String) async -> Void)?
-
     /// Seiten mit ungespeicherten Editor-Änderungen. Der Editor hält immer genau
     /// EINE Seite offen → der Set enthält höchstens die offene Seite (s.
     /// `applyEditorState`).
@@ -194,15 +199,23 @@ final class EditorBridge: NSObject, WKScriptMessageHandlerWithReply, EditorCoord
     /// Zuletzt gemeldeter Dirty-Zustand der offenen Seite (Entprellung der Events).
     private var lastNotifiedDirty = false
 
-    init(store: any LocalStore, api: APIClient? = nil) {
+    /// `rescueDirectory == nil` → Notablage nur im Speicher (Tests).
+    init(store: any LocalStore, api: APIClient? = nil, rescueDirectory: URL? = nil) {
         self.store = store
         self.api = api
+        self.rescue = TextRescue(store: store, directory: rescueDirectory)
     }
 
     /// Verbindet die Bridge mit der WebView (Swift→JS-Kanal). Wird vom
     /// `FocusWebView`-Host nach dem Erstellen der WKWebView aufgerufen.
     func attach(_ webView: WKWebView) {
         self.webView = webView
+    }
+
+    /// Ein neues Dokument lädt (Start, Fenster neu geöffnet, WebContent-Absturz):
+    /// der Nachzieh-Versuch der Rechtschreibung galt dem alten.
+    func documentWillLoad() {
+        spellcheckDeferredDone = false
     }
 
     // MARK: - WKScriptMessageHandlerWithReply
@@ -222,7 +235,7 @@ final class EditorBridge: NSObject, WKScriptMessageHandlerWithReply, EditorCoord
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage,
-                               replyHandler: @escaping (Any?, String?) -> Void) {
+                               replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
         // Härtung: nur der eigene Kanal und nur der Haupt-Frame. Die Facade wird
         // ohnehin nur dort injiziert (`forMainFrameOnly: true`) — ein (theoretisch)
         // eingebetteter iframe darf nicht laden/speichern.
@@ -293,6 +306,15 @@ final class EditorBridge: NSObject, WKScriptMessageHandlerWithReply, EditorCoord
     }
 }
 
+/// Warum der Editor ein `openPage` ablehnt (Op `openRefused`).
+enum OpenRefusal: String {
+    /// Das lokale Sichern der bisherigen Seite schlug fehl — ihr Text läge sonst
+    /// nirgends mehr.
+    case save
+    /// Kein Inhalt vorhanden: nie geladen und offline, oder am Server gelöscht.
+    case unavailable
+}
+
 // MARK: - Fehler
 
 enum BridgeError: LocalizedError {
@@ -317,7 +339,10 @@ enum BridgeError: LocalizedError {
         case .mergeTimedOut:         return "Bridge: Block-Merge zeitüberschritten"
         case .jsTimedOut(let label): return "Bridge: JS-Aufruf zeitüberschritten (\(label))"
         case .languagetool(let s):   return "Bridge: LanguageTool-Proxy antwortete mit Status \(s)"
-        case .pageDeleted(let id):   return "Bridge: Abschnitt \(id) wurde gelöscht — Save verworfen"
+        case .pageDeleted(let id):
+            // `PAGE_DELETED` ist Vertrag: der Glue erkennt daran den gewollt
+            // abgewiesenen Save (`saveBeforeLeaving`).
+            return "Bridge: PAGE_DELETED — Abschnitt \(id) wurde gelöscht, Save verworfen"
         }
     }
 }

@@ -15,32 +15,32 @@
 //
 
 import Foundation
-import Combine
+import Observation
 
+@Observable
 @MainActor
-final class WritingStatsStore: ObservableObject {
+final class WritingStatsStore {
     enum Key {
         static let showStats = "writing.showStats"
         static let pageGoal = "writing.pageGoalWords"
-        static let dailyBaseline = "writing.dailyBaseline"
     }
 
     /// Wörter der aktuell offenen Seite (aus der WebView gemeldet).
-    @Published private(set) var words: Int = 0
+    private(set) var words: Int = 0
     /// Zeichen (inkl. Leerzeichen) der aktuell offenen Seite.
-    @Published private(set) var characters: Int = 0
+    private(set) var characters: Int = 0
     /// Heute auf der offenen Seite geschriebene Wörter (Delta zur ersten
     /// Zählung des Tages für diese Seite). Kann beim Löschen negativ werden.
-    @Published private(set) var wordsToday: Int = 0
+    private(set) var wordsToday: Int = 0
     /// Heute auf der offenen Seite geschriebene Zeichen (Tages-Delta).
-    @Published private(set) var charactersToday: Int = 0
+    private(set) var charactersToday: Int = 0
 
     /// Stats-Anzeige in der Toolbar ein-/ausblenden.
-    @Published var showStats: Bool {
+    var showStats: Bool {
         didSet { UserDefaults.standard.set(showStats, forKey: Key.showStats) }
     }
     /// Wort-Ziel pro Seite (0 = kein Ziel → keine Fortschrittsanzeige).
-    @Published var pageGoalWords: Int {
+    var pageGoalWords: Int {
         didSet { UserDefaults.standard.set(pageGoalWords, forKey: Key.pageGoal) }
     }
 
@@ -54,20 +54,39 @@ final class WritingStatsStore: ObservableObject {
         var words: Int
         var chars: Int
     }
-    private var baselines: [String: DailyBaseline] = [:]
+    @ObservationIgnored private var baselines: [String: DailyBaseline] = [:]
+    /// Server, zu dem `baselines` gehört — Seiten-IDs gelten nur dort.
+    @ObservationIgnored private var slug = ""
+    @ObservationIgnored private var dayObserver: Task<Void, Never>?
     /// Seite der letzten Zählung — ein Sprung ohne Eingabe wird nur dann aus der
     /// Tagesbilanz herausgerechnet, wenn er dieselbe Seite betrifft.
-    private var lastReportedPageId: String?
+    @ObservationIgnored private var lastReportedPageId: String?
 
     init() {
         let d = UserDefaults.standard
         showStats = (d.object(forKey: Key.showStats) as? Bool) ?? true
         pageGoalWords = d.integer(forKey: Key.pageGoal)   // Default 0 = aus
-        if let data = d.data(forKey: Key.dailyBaseline),
-           let decoded = try? JSONDecoder().decode([String: DailyBaseline].self, from: data) {
-            // Beim Laden bereits veraltete Tage verwerfen.
-            baselines = decoded.filter { $0.value.date == Self.todayKey() }
+        loadBaselines()
+        // Um Mitternacht beginnt „heute" bei null, auch ohne Tastendruck.
+        dayObserver = Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: .NSCalendarDayChanged).map({ _ in () }) {
+                self?.startNewDay()
+            }
         }
+    }
+
+    deinit { dayObserver?.cancel() }
+
+    private func loadBaselines() {
+        slug = ServerNamespace.currentSlug
+        let data = UserDefaults.standard.data(forKey: ServerScopedKey.writingDailyBaseline.key(slug: slug))
+        let decoded = data.flatMap { try? JSONDecoder().decode([String: DailyBaseline].self, from: $0) } ?? [:]
+        baselines = decoded.filter { $0.value.date == DayKey.string() }
+    }
+
+    private func startNewDay() {
+        guard let pageId = lastReportedPageId else { return }
+        update(pageId: pageId, words: words, chars: characters, typed: false)
     }
 
     /// Geschätzte Lesezeit in Minuten (200 Wörter/Min, min. 1 bei Inhalt).
@@ -108,7 +127,8 @@ final class WritingStatsStore: ObservableObject {
             return
         }
 
-        let today = Self.todayKey()
+        if slug != ServerNamespace.currentSlug { loadBaselines() }
+        let today = DayKey.string()
         var changed = false
         // Veraltete Einträge (andere Tage) lazy ausmisten.
         let pruned = baselines.filter { $0.value.date == today }
@@ -138,13 +158,8 @@ final class WritingStatsStore: ObservableObject {
 
     private func persistBaselines() {
         if let data = try? JSONEncoder().encode(baselines) {
-            UserDefaults.standard.set(data, forKey: Key.dailyBaseline)
+            UserDefaults.standard.set(data, forKey: ServerScopedKey.writingDailyBaseline.key(slug: slug))
         }
     }
 
-    /// Lokales Tagesdatum als `YYYY-MM-DD` (Schlüssel der Tagesbaseline).
-    private static func todayKey() -> String {
-        let c = Calendar.current.dateComponents([.year, .month, .day], from: Date())
-        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
-    }
 }

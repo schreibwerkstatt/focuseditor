@@ -57,7 +57,8 @@ enum JobPolling {
     /// Transiente Lesefehler (Netz-Zucken, kurzer 5xx, unlesbare Antwort)
     /// überspringen einen Tick, statt den Lauf abzubrechen: der Job läuft
     /// serverseitig weiter, und ein abgebrochenes Warten würde dem Nutzer ein
-    /// Scheitern melden, das keins ist. Endgültig ist dagegen ein 4xx: 404 heisst
+    /// Scheitern melden, das keins ist (ebenso 408/429: „später noch einmal").
+    /// Endgültig ist jeder andere 4xx: 404 heisst
     /// „Job weg" (die Queue lebt im Speicher — ein Server-Neustart verliert ihn),
     /// das endet sofort als `.failed` statt erst nach dem Deckel (Minuten).
     /// 401 wird geworfen (Session vorbei, kein Weiterpollen ohne Token).
@@ -81,7 +82,8 @@ enum JobPolling {
                                          decode: JobStatusEnvelope<Result>.self)
             } catch AuthError.unauthorized {
                 throw AuthError.unauthorized
-            } catch let AuthError.server(status, code, _) where (400..<500).contains(status) {
+            } catch let AuthError.server(status, code, _)
+                where (400..<500).contains(status) && status != 408 && status != 429 {
                 return .failed(code: code ?? (status == 404 ? "JOB_NOT_FOUND" : nil))
             } catch is CancellationError {
                 throw CancellationError()

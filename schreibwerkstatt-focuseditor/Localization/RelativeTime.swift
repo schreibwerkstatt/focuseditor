@@ -30,10 +30,8 @@ enum RelativeTime {
 
     /// Kurze Relativ-Zeit in der App-Sprache (z. B. „vor 3 Std.").
     ///
-    /// - Parameter localeCode: Standardmässig die aktive App-Sprache. Views, die am
-    ///   `LocalizationController` hängen, übergeben dessen `locale` explizit — so
-    ///   bleibt die SwiftUI-Abhängigkeit sichtbar und die Ansicht rendert beim
-    ///   Sprachwechsel neu (ein Zugriff auf `L10nStore.shared` allein tut das nicht).
+    /// - Parameter localeCode: Standardmässig die aktive App-Sprache (`L10nStore`
+    ///   ist beobachtbar — die Ansicht rendert beim Sprachwechsel neu).
     static func string(for date: Date,
                        localeCode: String = L10nStore.shared.localeCode,
                        relativeTo reference: Date = Date()) -> String {

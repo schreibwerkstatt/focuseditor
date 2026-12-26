@@ -8,8 +8,8 @@
 //  Grundlage für die Nebeneinander-Ansicht in `ConflictResolutionView`.
 //
 //  Bewusst KEIN NSAttributedString-HTML-Parsing: das ist OS-versionsabhängig
-//  (nicht deterministisch testbar) und braucht WebKit/Main-Thread. Der schlanke
-//  Tag-Stripper hier ist deterministisch und damit unit-testbar.
+//  (nicht deterministisch testbar) und braucht WebKit/Main-Thread. Der gemeinsame
+//  Scanner (`Store/HTMLText.swift`) ist deterministisch und damit unit-testbar.
 //
 
 import Foundation
@@ -22,57 +22,14 @@ struct DiffParagraph: Identifiable, Equatable {
     let changed: Bool
 }
 
-/// HTML → lesbare Absätze. Block-Enden (`</p>`, Überschriften, `<li>`, `<br>` …)
-/// werden zu Absatzgrenzen; restliche Tags fallen weg, ein paar Entities werden
-/// dekodiert. `data-bid`-Attribute o. Ä. interessieren hier nicht — es geht nur
-/// um den lesbaren Text für den Vergleich, nicht um die Speicherform.
+/// HTML → lesbare Absätze für den Vergleich (`HTMLText`), Trennlinien sichtbar.
+/// `data-bid`-Attribute o. Ä. interessieren hier nicht — es geht nur um den
+/// lesbaren Text, nicht um die Speicherform.
 enum ConflictText {
-    private static let blockClose = [
-        "</p>", "</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>",
-        "</li>", "</blockquote>", "</div>", "</pre>",
-    ]
-
-    /// Sichtbarer Platzhalter für eine Trennlinie (`<hr>`). Ohne ihn fiele die
-    /// Linie beim Tag-Strippen spurlos weg — ein Konflikt, der nur eine Linie
-    /// einfügt oder entfernt, sähe in beiden Spalten identisch aus. Typografisches
-    /// Zeichen (Szenentrenner), kein Wort → nicht lokalisiert.
-    static let ruleMarker = "* * *"
+    static let ruleMarker = HTMLText.ruleMarker
 
     static func paragraphs(fromHTML html: String) -> [String] {
-        // `<hr>` trägt Attribute (`data-bid`, …) und ist leer → als eigener Absatz
-        // VOR dem Tag-Strippen einsetzen; die Zeilenumbrüche machen ihn zur Grenze.
-        var s = html.replacingOccurrences(of: "<hr\\b[^>]*>", with: "\n\(ruleMarker)\n",
-                                          options: [.regularExpression, .caseInsensitive])
-        for br in ["<br>", "<br/>", "<br />"] {
-            s = s.replacingOccurrences(of: br, with: "\n", options: .caseInsensitive)
-        }
-        for tag in blockClose {
-            s = s.replacingOccurrences(of: tag, with: "\n", options: .caseInsensitive)
-        }
-        s = stripTags(s)
-        s = decodeEntities(s)
-        return s.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    }
-
-    private static func stripTags(_ s: String) -> String {
-        var out = ""
-        var inTag = false
-        for ch in s {
-            if ch == "<" { inTag = true; continue }
-            if ch == ">" { inTag = false; continue }
-            if !inTag { out.append(ch) }
-        }
-        return out
-    }
-
-    private static func decodeEntities(_ s: String) -> String {
-        var r = s
-        let map = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
-                   "&quot;": "\"", "&#39;": "'", "&apos;": "'"]
-        for (k, v) in map { r = r.replacingOccurrences(of: k, with: v) }
-        return r
+        HTMLText.lines(from: html, markingRules: true)
     }
 }
 

@@ -101,7 +101,7 @@ struct WritingStatsLabel: View {
 /// Der Hover-Tooltip nennt den Zeitpunkt der letzten erfolgreichen Synchronisation.
 struct SyncStatusLabel: View {
     let status: SyncEngine.Status
-    let conflicts: [SyncEngine.Conflict]
+    let conflicts: [SyncConflict]
     let lastSyncedAt: Date?
     /// Anzahl lokal noch nicht gepushter Seiten (Outbox) — im idle-Zustand dezent
     /// sichtbar, damit „X Seiten warten auf Upload" nicht nur im Settings-Tab steht.
@@ -112,7 +112,7 @@ struct SyncStatusLabel: View {
     var lastError: String?
     /// Öffnet die Konflikt-Auflösungs-Ansicht (Nebeneinander-Diff) für eine Seite.
     /// Die eigentliche lokal/server-Wahl trifft der Nutzer dort informiert.
-    var onInspect: (SyncEngine.Conflict) -> Void = { _ in }
+    var onInspect: (SyncConflict) -> Void = { _ in }
 
     /// Reservierter Mindest-Slot: hält die Nachbarn (Fokus-/Darstellungs-Knopf,
     /// Überlauf) ruhig, wenn der häufige idle↔syncing-Wechsel kurz den Spinner

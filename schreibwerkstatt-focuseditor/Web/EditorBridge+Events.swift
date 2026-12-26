@@ -124,6 +124,9 @@ extension EditorBridge {
     @discardableResult
     func reloadPage(pageId: String, html: String, baseUpdatedAt: Double, force: Bool) async -> Bool {
         guard webView != nil else { return false }
+        // Der Editor zeigt Text aus der Notablage, den der Spiegel noch nicht hat —
+        // für ihn sieht die Seite sauber aus, der Server-Stand ersetzte ihn.
+        guard force || rescue.pending(pageId) == nil else { return false }
         let result = await callJS("serverUpdate", """
             const fb = window.__focusBridge;
             if (!fb || typeof fb._serverUpdate !== 'function') { return false; }
@@ -152,12 +155,41 @@ extension EditorBridge {
     /// Buchwechsel ODER bewusst über die Toolbar. Der Editor-Glue sichert zuerst
     /// den aktuellen Stand (local-first), leert dann die Schreibfläche und blendet
     /// eine ruhige Leerfläche ein. Setzt die offene Seite zurück (Toolbar leert
-    /// sich). No-op ohne WebView; Fehler werden nur geloggt (kein Datenverlust —
-    /// der Stand wurde JS-seitig vor dem Leeren gesichert).
-    func closePage() async {
-        guard webView != nil else { return }
-        applyEditorState(pageId: nil, dirty: false)
-        await emit("closePage")
+    /// sich). No-op ohne WebView.
+    ///
+    /// `false` = das lokale Sichern schlug fehl oder antwortete nicht rechtzeitig;
+    /// die Seite gilt weiter als offen (ihr Text läge sonst nirgends mehr). `force`
+    /// leert trotzdem — nur für das Umhängen auf einen anderen Spiegel.
+    ///
+    /// Zustand erst NACH der Antwort zurücksetzen: bis dahin steht der Text nur im
+    /// Editor. Gälte die Seite schon als geschlossen und sauber, hielte ein
+    /// Sync-Durchlauf dazwischen sie für frei überschreibbar.
+    @discardableResult
+    func closePage(force: Bool = false) async -> Bool {
+        guard webView != nil else { return true }
+        let closing = openPageId
+        let closed: Bool
+        do {
+            let result = try await evaluateJS("""
+                const fb = window.__focusBridge;
+                if (!fb) { return true; }
+                if (typeof fb._closePage !== 'function') { fb._receive?.('closePage', payload); return true; }
+                return (await fb._closePage(payload)) !== false;
+                """,
+                arguments: ["payload": ["force": force]], timeoutError: .jsTimedOut("closePage"))
+            closed = (result as? Bool) != false
+        } catch BridgeError.jsTimedOut {
+            log.error("closePage: keine Antwort des Editors")
+            closed = false
+        } catch {
+            // Kein Dokument mehr da (WebContent-Prozess weg) → nichts zu sichern.
+            log.error("closePage fehlgeschlagen: \(error.localizedDescription, privacy: .public)")
+            closed = true
+        }
+        guard closed || force else { return false }
+        // Nur, wenn nicht inzwischen schon die nächste Seite offen ist.
+        if openPageId == closing { applyEditorState(pageId: nil, dirty: false) }
+        return closed
     }
 
     // MARK: - Darstellungs-Events
@@ -326,22 +358,5 @@ extension EditorBridge {
         return MergeOutcome(merged: merged, conflictCount: count,
                             mergedRemote: dict["mergedRemote"] as? String,
                             remoteUnchanged: (dict["remoteUnchanged"] as? Bool) ?? false)
-    }
-}
-
-/// Erfüllt eine Continuation genau einmal — der Wettlauf zwischen JS-Antwort und
-/// Timeout in `evaluateJS` darf nicht doppelt resumen (Absturz).
-@MainActor
-private final class ResumeOnce {
-    private var continuation: CheckedContinuation<Any?, Error>?
-
-    init(_ continuation: CheckedContinuation<Any?, Error>) {
-        self.continuation = continuation
-    }
-
-    func resume(with result: Result<Any?, Error>) {
-        guard let continuation else { return }
-        self.continuation = nil
-        continuation.resume(with: result)
     }
 }

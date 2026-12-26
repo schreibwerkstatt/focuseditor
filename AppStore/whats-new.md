@@ -19,6 +19,32 @@ Zwei Regeln, damit der Text stimmt:
 Die Erstversion braucht keinen Text — Apple zeigt „Neue Funktionen“ erst ab dem
 ersten Update und lässt das Feld dort leer.
 
+## 3.31 · Deutsch (max. 4000)
+
+```
+• Sicherer beim Zusammenführen: Wurde ein Abschnitt gleichzeitig auf zwei Geräten geändert, konnten in seltenen Fällen mit ⏎ neu angelegte Absätze verloren gehen. Das ist behoben
+• Lässt sich dein Text beim Verlassen eines Abschnitts nicht speichern, etwa weil der Speicherplatz voll ist, legt ihn die App getrennt ab und übernimmt ihn, sobald es wieder geht. Gelingt auch das nicht, erscheint ein Hinweis mit „Text kopieren“
+• Lässt sich die lokale Datenbank nicht öffnen, schreibst du in einer Ersatzdatei weiter; beim nächsten normalen Start wird der Text übernommen
+• Abmelden und Server wechseln brechen ab, wenn der offene Abschnitt nicht gesichert werden konnte
+• Wurde ein Abschnitt am Server gelöscht, während du noch ungesyncte Änderungen hast, entscheidest du selbst: als neuen Abschnitt anlegen, Text kopieren oder verwerfen
+• Ein Abschnitt, der noch nie auf diesen Mac geladen wurde, öffnet sich offline nicht mehr als leere Fläche; stattdessen erscheint ein Hinweis
+• Frühere Fassungen: Die Herkunft jeder Fassung ist jetzt lesbar beschriftet. Wurde der Abschnitt inzwischen anderswo geändert, fragt die App vor dem Wiederherstellen nach, und bei einem offenen Konflikt führt sie dich zuerst dorthin
+• Synonyme: Bei Wörtern mit mehreren Bedeutungen lassen sich weitere Bedeutungen einblenden
+```
+
+## 3.31 · English (max 4000)
+
+```
+• Safer merging: when a section was changed on two devices at the same time, paragraphs newly created with ⏎ could be lost in rare cases. This is fixed
+• If your text cannot be saved when you leave a section, for example because the disk is full, the app stores it separately and brings it back as soon as it can. If even that fails, a notice with “Copy text” appears
+• If the local database cannot be opened, you keep writing in a backup file; the text is brought back at the next normal start
+• Signing out and switching servers stop if the open section could not be saved
+• If a section was deleted on the server while you still have unsynced changes, you decide: create it as a new section, copy the text or discard it
+• A section that was never loaded onto this Mac no longer opens as a blank page when you are offline; you see a notice instead
+• Earlier versions: the origin of each version now has a readable label. If the section has been changed elsewhere in the meantime, the app asks before restoring, and if there is an open conflict it takes you there first
+• Synonyms: for words with several meanings, you can show further meanings
+```
+
 ## 3.30 · Deutsch (max. 4000)
 
 ```

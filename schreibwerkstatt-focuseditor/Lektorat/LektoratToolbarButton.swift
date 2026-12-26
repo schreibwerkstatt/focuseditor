@@ -15,8 +15,8 @@ import SwiftUI
 /// des Laufs zeigt er einen Spinner und bricht auf Klick ab. Nur sichtbar, wenn
 /// eine Seite offen ist (Aufrufer prüft das) — ohne Seite gäbe es nichts zu prüfen.
 struct LektoratToolbarButton: View {
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var lektorat: LektoratJobStore
+    @Environment(LibraryStore.self) private var library
+    @Environment(LektoratJobStore.self) private var lektorat
 
     @State private var hovering = false
 
@@ -80,7 +80,7 @@ struct LektoratToolbarButton: View {
 /// Web-App, wo die Findings stehen. Bewusst zurückgenommen (Papier-Ton statt
 /// Warnfarbe — es ist ein Ergebnis, kein Datenverlust) und manuell schliessbar.
 struct LektoratResultBanner: View {
-    @EnvironmentObject private var lektorat: LektoratJobStore
+    @Environment(LektoratJobStore.self) private var lektorat
     @Environment(\.openURL) private var openURL
 
     var body: some View {

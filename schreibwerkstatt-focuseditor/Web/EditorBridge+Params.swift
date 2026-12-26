@@ -125,6 +125,15 @@ extension EditorBridge {
         return Int(value)
     }
 
+    /// Optionale Zeichenposition (0-basiert, ganzzahlig, höchstens `max`).
+    /// `null`, Brüche, negative und zu grosse Werte → `nil`.
+    func optOffset(_ params: [String: Any], _ key: String, max: Int) -> Int? {
+        guard let value = Self.finiteDouble(params[key]),
+              value >= 0, value <= Double(max),
+              value == value.rounded(.towardZero) else { return nil }
+        return Int(value)
+    }
+
     /// Optionaler Zeitstempel (Epoch-ms, `baseUpdatedAt`). Verwirft NaN/Unendlich
     /// und Werte ≤ 0 — eine kaputte Basis würde jeden Konflikt-Vergleich des Syncs
     /// verbiegen (und `WHERE updated_at = ?` nie treffen).

@@ -16,8 +16,8 @@ import SwiftUI
 // MARK: - Abschnitt im Konto-Tab
 
 struct AccountDeletionSection: View {
-    @EnvironmentObject private var auth: AuthStore
-    @EnvironmentObject private var core: AppCore
+    @Environment(AuthStore.self) private var auth
+    @Environment(AppCore.self) private var core
     @State private var showSheet = false
 
     var body: some View {
@@ -36,9 +36,6 @@ struct AccountDeletionSection: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .sheet(isPresented: $showSheet) {
-            // Den Controller explizit als `@ObservedObject` weiterreichen: über
-            // `AppCore` (nur ein `let`) kämen seine Zustandswechsel nicht in der
-            // View an.
             AccountDeletionSheet(deletion: core.accountDeletion, isPresented: $showSheet)
         }
     }
@@ -53,7 +50,7 @@ struct AccountDeletionSection: View {
 // MARK: - Bestätigungs-Sheet
 
 private struct AccountDeletionSheet: View {
-    @ObservedObject var deletion: AccountDeletionController
+    let deletion: AccountDeletionController
     @Environment(\.openURL) private var openURL
     @Binding var isPresented: Bool
     @State private var typed = ""

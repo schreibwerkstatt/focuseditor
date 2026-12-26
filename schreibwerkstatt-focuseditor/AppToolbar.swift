@@ -20,32 +20,33 @@
 
 import SwiftUI
 import AppKit
-import Combine
+import Observation
 
 /// Geteilter UI-Zustand der Toolbar, seit sie als natives Titelleisten-Accessory
 /// (statt als Content-Leiste) gehostet wird: Der Editor-Host und die im
 /// `NSTitlebarAccessoryViewController` gehostete `AppToolbar` leben in getrennten
 /// SwiftUI-Bäumen — gemeinsamer Zustand (offener Seiten-Picker, zu prüfender
-/// Konflikt) läuft darum über dieses geteilte ObservableObject statt über
+/// Konflikt) läuft darum über dieses geteilte Objekt statt über
 /// `@State`/`@Binding`.
+@Observable
 @MainActor
-final class ToolbarUIState: ObservableObject {
+final class ToolbarUIState {
     /// Sichtbarkeit des beschwörbaren Seiten-Pickers (⌘O).
-    @Published var pickerOpen = false
+    var pickerOpen = false
     /// Aktuell im Auflösungs-Sheet geprüfter Konflikt (`nil` = zu).
-    @Published var inspectingConflict: SyncEngine.Conflict?
+    var inspectingConflict: SyncConflict?
     /// Sichtbarkeit des Revisions-Sheets („Frühere Fassungen …", ⌘⇧R).
-    @Published var revisionsOpen = false
+    var revisionsOpen = false
     /// Sichtbarkeit des „Neue Seite"-Dialogs (⌘N).
-    @Published var newPageOpen = false
+    var newPageOpen = false
     /// Seite, die gerade umbenannt wird (`nil` = kein Dialog offen).
-    @Published var renamingPage: PagePickerRow?
+    var renamingPage: PagePickerRow?
     /// Seite, deren Löschung bestätigt werden soll.
-    @Published var deletingPage: PagePickerRow?
+    var deletingPage: PagePickerRow?
     /// Steht der Editor (Fenster offen, angemeldet, Bundle bereit)? Die Sheets
     /// hängen am Editor-Host — ohne ihn merkten sich die Menübefehle (⌘N, ⌘⇧R)
     /// ihr Sheet nur und liessen es nach dem nächsten Login ungefragt aufspringen.
-    @Published var editorAvailable = false
+    var editorAvailable = false
 
     /// Editor-Host verschwindet (Abmelden, Fenster zu, Bundle-Fehler): offene
     /// Dialoge und den Picker zurücksetzen, statt sie beim Wiederkehren
@@ -61,20 +62,20 @@ final class ToolbarUIState: ObservableObject {
 }
 
 struct AppToolbar: View {
-    @EnvironmentObject private var auth: AuthStore
-    @EnvironmentObject private var sync: SyncEngine
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var writingStats: WritingStatsStore
+    @Environment(AuthStore.self) private var auth
+    @Environment(SyncEngine.self) private var sync
+    @Environment(LibraryStore.self) private var library
+    @Environment(WritingStatsStore.self) private var writingStats
     /// Schreibzeit-Tracker — liefert die heute geschriebene Zeit für den Überlauf
     /// (die Daten wurden bisher nur an den Server gemeldet, nie lokal gezeigt).
-    @EnvironmentObject private var writingTime: WritingTimeTracker
+    @Environment(WritingTimeTracker.self) private var writingTime
     /// Geteilter UI-Zustand mit dem Editor-Host (Seiten-Picker + Konflikt-Sheet) —
     /// nötig, weil die Toolbar jetzt in einem eigenen, vom Host getrennten
     /// SwiftUI-Baum (Titelleisten-Accessory) lebt.
-    @EnvironmentObject private var toolbarUI: ToolbarUIState
+    @Environment(ToolbarUIState.self) private var toolbarUI
     /// Laufendes Lektorat — sein Knopf bleibt auch nach dem Schliessen der
     /// Seite stehen, damit der Lauf abbrechbar bleibt.
-    @EnvironmentObject private var lektorat: LektoratJobStore
+    @Environment(LektoratJobStore.self) private var lektorat
 
     /// Hover-Zustand des Überlauf-Menüs (Material-Highlight).
     @State private var overflowHover = false

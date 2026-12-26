@@ -49,3 +49,26 @@ enum AuthError: Error, LocalizedError {
         }
     }
 }
+
+extension Error {
+    /// Text für den Nutzer: die lokalisierte Beschreibung, sonst die des Systems.
+    var userMessage: String {
+        (self as? LocalizedError)?.errorDescription ?? localizedDescription
+    }
+
+    /// Dasselbe mit den Texten einer Aktion: was nicht angegeben ist und kein
+    /// allgemeines Problem (Token, Adresse) beschreibt, wird `otherwise` — eine
+    /// rohe Statuszeile hilft dem Schreibenden nicht.
+    func userMessage(offline: String? = nil, forbidden: String? = nil, notFound: String? = nil,
+                     locked: String? = nil, otherwise: String) -> String {
+        guard let error = self as? AuthError else { return otherwise }
+        switch error {
+        case .network: return offline ?? otherwise
+        case .unauthorized, .invalidServerURL, .malformedToken: return userMessage
+        case .server(403, _, _): return forbidden ?? otherwise
+        case .server(404, _, _): return notFound ?? otherwise
+        case .server(423, _, _): return locked ?? otherwise
+        case .server, .decoding: return otherwise
+        }
+    }
+}

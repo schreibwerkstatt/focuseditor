@@ -53,9 +53,8 @@ enum LocalDataPurge {
         }
         // Nicht server-skopiert, aber aus Nutzerinhalten abgeleitet: die
         // Legacy-Schlüssel von vor dem Namespacing (`ServerScopedKey.legacyKeys`,
-        // damit ein neu hinzugekommener Schlüssel hier nicht vergessen wird) und
-        // die Tages-Baseline der Wortzahl.
-        for key in ServerScopedKey.legacyKeys + ["writing.dailyBaseline"] {
+        // damit ein neu hinzugekommener Schlüssel hier nicht vergessen wird).
+        for key in ServerScopedKey.legacyKeys {
             defaults.removeObject(forKey: key)
         }
     }

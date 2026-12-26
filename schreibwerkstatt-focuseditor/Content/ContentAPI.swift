@@ -163,17 +163,17 @@ final class ContentAPI {
 
         for p in tree.topPages {
             rows.append(PagePickerRow(id: p.id,
-                                      name: p.name ?? "Ohne Titel",
+                                      name: p.name ?? t("picker.untitled"),
                                       chapterPath: [],
                                       updatedAt: date(from: p.updated_at)))
         }
 
         func walk(_ chapters: [TreeChapterDTO], path: [String]) {
             for ch in chapters {
-                let childPath = path + [ch.name ?? "Ohne Titel"]
+                let childPath = path + [ch.name ?? t("picker.untitled")]
                 for p in ch.pages {
                     rows.append(PagePickerRow(id: p.id,
-                                              name: p.name ?? "Ohne Titel",
+                                              name: p.name ?? t("picker.untitled"),
                                               chapterPath: childPath,
                                               updatedAt: date(from: p.updated_at),
                                               chapterId: ch.id))

@@ -27,7 +27,16 @@ final class SyncEngineSaveIdTests: XCTestCase {
             at: AppSupport.serverDir().appendingPathComponent("syncstate.json"))
     }
 
+    private var engines: [SyncEngine] = []
+
     override func tearDown() {
+        // Snapshot-Writes laufen asynchron: abwarten und danach löschen, sonst
+        // landet der Zustand dieses Tests NACH dem `setUp` des nächsten auf der
+        // Platte und dessen Engine erbt Konflikte und Basen.
+        engines.forEach { $0.stateStore.flushForTesting() }
+        engines = []
+        try? FileManager.default.removeItem(
+            at: AppSupport.serverDir().appendingPathComponent("syncstate.json"))
         MockURLProtocol.handler = nil
         super.tearDown()
     }
@@ -38,9 +47,10 @@ final class SyncEngineSaveIdTests: XCTestCase {
         let api = APIClient(tokenProvider: { "swd_test" }, session: URLSession(configuration: cfg))
         let engine = SyncEngine(api: api, content: ContentAPI(api: api), store: store,
                                 reachability: nil, shouldSync: { true })
+        engines.append(engine)
         engine.editor = editor
         engine.stateStore.mutate { $0 = SyncState() }
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = self.base }
+        store.isos["5"] = base
         return engine
     }
 
@@ -83,7 +93,7 @@ final class SyncEngineSaveIdTests: XCTestCase {
         XCTAssertTrue(engine.conflicts.isEmpty, "kein Konflikt gegen sich selbst")
         let pending = try await store.pendingOutbox()
         XCTAssertTrue(pending.isEmpty)
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["5"], newer)
+        XCTAssertEqual(store.isos["5"], newer)
         let ancestor = try await store.serverBaseHtml(id: "5")
         XCTAssertEqual(ancestor, "<p>eins zwei</p>")
     }
@@ -118,7 +128,7 @@ final class SyncEngineSaveIdTests: XCTestCase {
                        "derselbe Eintrag → dieselbe Kennung")
         let pending = try await store.pendingOutbox()
         XCTAssertTrue(pending.isEmpty)
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["5"], newest)
+        XCTAssertEqual(store.isos["5"], newest)
         XCTAssertEqual(store.pages["5"]?.html, "<p>eins zwei</p>")
     }
 
@@ -155,6 +165,9 @@ final class SyncEngineSaveIdTests: XCTestCase {
         router.on("PUT", "/content/pages/5", [Stub(status: 503, json: #"{}"#)])
 
         try await engine.pushOutbox()
+        try await engine.pushOutbox()
+        XCTAssertEqual(pushedBodies().count, 1, "eben abgelehnt → der nächste Tick wartet")
+        engine.rejectedPushes = [:]   // Wartezeit abgelaufen
         try await engine.pushOutbox()
 
         let bodies = pushedBodies()
@@ -228,6 +241,6 @@ final class SyncEngineSaveIdTests: XCTestCase {
         let pending = try await store.pendingOutbox()
         XCTAssertEqual(pending.map(\.html), ["<p>eins zwei</p>"], "Nachfolger bleibt in der Outbox")
         XCTAssertEqual(pending.first?.sentUnconfirmedIds, [], "bestätigte Kennung nicht weiter mitschicken")
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["5"], newer)
+        XCTAssertEqual(store.isos["5"], newer)
     }
 }

@@ -2,21 +2,19 @@
 //  SyncState.swift
 //  schreibwerkstatt-focuseditor
 //
-//  Persistente Server-Koordinationsdaten des Syncs — bewusst getrennt vom
-//  LocalStore (dem Inhalts-Spiegel). Hält:
-//   • `bookIds`        — bekannte Bücher (einmalig aus GET /content/books).
-//   • `cursors`        — Keyset-Pull-Cursor pro Buch.
-//   • `serverBaseISO`  — exakte Server-`updated_at`-ISO je Seite, also die
-//                        Basis für den nächsten Push (`expected_updated_at`).
+//  Persistente Server-Koordinationsdaten des Syncs — getrennt vom LocalStore
+//  (Inhalte UND Push-Basen, s. dort). Hält, was nicht an einer Seite hängt:
+//   • `bookIds`   — bekannte Bücher (aus GET /content/books).
+//   • `cursors`   — Keyset-Pull-Cursor pro Buch.
+//   • `conflicts` — offene 409-Konflikte.
 //
-//  Persistenz vorerst als JSON-Snapshot im Application-Support (wie der
-//  Platzhalter-LocalStore); später wandert das ggf. in dieselbe GRDB-DB.
+//  JSON-Snapshot im Application-Support, klein genug für einen Voll-Rewrite.
 //
 
 import Foundation
 import OSLog
 
-private let syncStateLog = AppLog.syncState
+nonisolated private let syncStateLog = AppLog.syncState
 
 // `nonisolated`, weil der Snapshot off-main (auf der `ioQueue`) encodiert wird —
 // unter der MainActor-Default-Isolation des Targets wäre die Codable-Conformance
@@ -26,34 +24,29 @@ nonisolated struct SyncState: Codable, Sendable, Equatable {
     var bookIds: [Int] = []
     /// Pull-Cursor je Buch-ID.
     var cursors: [Int: SyncCursorDTO] = [:]
-    /// Exakte Server-ISO-Basis je Seiten-ID (String-Key = Store-Seiten-ID).
-    var serverBaseISO: [String: String] = [:]
     /// Offene, noch nicht aufgelöste 409-Konflikte. MIT persistiert (statt rein
     /// in-memory), damit ein App-Neustart die Konflikt-Markierung NICHT verliert:
     /// sonst würde die betroffene Seite beim nächsten Start blind neu gepusht,
     /// liefe wieder ins 409 und der Nutzer verlöre die Spur (mehrere nutzlose
-    /// Merge-Roundtrips je Start). Spiegelt `SyncEngine.Conflict`.
-    var conflicts: [PersistedConflict] = []
+    /// Merge-Roundtrips je Start).
+    var conflicts: [SyncConflict] = []
 
-    /// NUR zum Einlesen alter Snapshots: bis Build 21 lag der Merge-Ancestor (das
-    /// volle Server-HTML JEDER je gepullten Seite) unter dem Key `serverBaseHtml`
-    /// hier im JSON. Gemessen waren das 3096 Seiten / 19 MB — 97 % der Datei —, und
-    /// weil `mutate` immer den GANZEN Snapshot neu kodiert und der Poll-Tick pro
-    /// Buch den (unveränderten) Cursor zurückschreibt, wurden alle ~5 s ~20 MB
-    /// kodiert und geschrieben (~50 % CPU-Spitzen, ~4 MB/s Dauerlast auf die SSD).
+    /// Alt-Bestand: Push-Basen, die früher hier lagen und heute Spalten der Seite
+    /// sind (`page.serverBaseISO` / `serverBaseHtml`). `SyncEngine.migrateLegacyBases`
+    /// zieht sie einmalig um und leert die Felder.
     ///
-    /// Der Ancestor lebt jetzt als Spalte `page.serverBaseHtml` in SQLite
-    /// (Row-Update statt Voll-Rewrite). Dieses Feld wird **nicht mehr encodiert**;
-    /// `SyncEngine.migrateLegacyAncestors()` schiebt die Altwerte einmalig in den
-    /// Store und leert es — der darauf folgende Snapshot schreibt die 19 MB
-    /// endgültig weg.
+    /// Die ISO-Basen werden bis dahin weiter mitgeschrieben: gingen sie vor dem
+    /// Umzug verloren, müsste jede offene Seite über einen Merge neu geklärt
+    /// werden. Der Ancestor (das volle Server-HTML jeder Seite, gemessen 19 MB)
+    /// dagegen nicht — er machte jeden Snapshot zum 20-MB-Write.
+    var legacyBaseISO: [String: String] = [:]
     var legacyServerBaseHtml: [String: String] = [:]
 
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case bookIds, cursors, serverBaseISO, conflicts
-        /// Alt-Key des ausgezogenen Ancestor-Dictionaries (nur Lesen, s. o.).
+        case bookIds, cursors, conflicts
+        case legacyBaseISO = "serverBaseISO"
         case legacyServerBaseHtml = "serverBaseHtml"
     }
 
@@ -63,8 +56,8 @@ nonisolated struct SyncState: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         bookIds = try c.decodeIfPresent([Int].self, forKey: .bookIds) ?? []
         cursors = try c.decodeIfPresent([Int: SyncCursorDTO].self, forKey: .cursors) ?? [:]
-        serverBaseISO = try c.decodeIfPresent([String: String].self, forKey: .serverBaseISO) ?? [:]
-        conflicts = try c.decodeIfPresent([PersistedConflict].self, forKey: .conflicts) ?? []
+        legacyBaseISO = try c.decodeIfPresent([String: String].self, forKey: .legacyBaseISO) ?? [:]
+        conflicts = try c.decodeIfPresent([SyncConflict].self, forKey: .conflicts) ?? []
         legacyServerBaseHtml = try c.decodeIfPresent([String: String].self,
                                                      forKey: .legacyServerBaseHtml) ?? [:]
     }
@@ -76,16 +69,16 @@ nonisolated struct SyncState: Codable, Sendable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(bookIds, forKey: .bookIds)
         try c.encode(cursors, forKey: .cursors)
-        try c.encode(serverBaseISO, forKey: .serverBaseISO)
         try c.encode(conflicts, forKey: .conflicts)
+        if !legacyBaseISO.isEmpty { try c.encode(legacyBaseISO, forKey: .legacyBaseISO) }
     }
 }
 
-/// Persistierbare Form eines 409-Konflikts (Codable-Spiegel von
-/// `SyncEngine.Conflict`, der MainActor-isoliert ist und daher nicht direkt in
-/// den off-main encodierten `SyncState` passt).
-nonisolated struct PersistedConflict: Codable, Sendable, Equatable {
+/// Ein erfasster, noch nicht aufgelöster Server-Konflikt (409/404).
+nonisolated struct SyncConflict: Codable, Sendable, Equatable, Identifiable {
+    var id: String { pageId }
     var pageId: String
+    /// Anzeigename der Seite (für die Konflikt-UI) — lokaler `pageName`/Titel.
     var pageName: String?
     var serverUpdatedAt: String?
     var serverEditorName: String?
@@ -95,8 +88,7 @@ nonisolated struct PersistedConflict: Codable, Sendable, Equatable {
 ///
 /// Der In-Memory-Zustand lebt auf dem MainActor; das Encodieren + Schreiben
 /// läuft NICHT dort, sondern auf einer eigenen seriellen Queue. So blockiert
-/// ein Save-/Pull-Tick den Main-Thread nicht, auch wenn der Snapshot (inkl.
-/// `serverBaseHtml`) groß wird. FIFO-Serialität garantiert Last-Write-Wins.
+/// ein Pull-Tick den Main-Thread nicht. FIFO-Serialität garantiert Last-Write-Wins.
 @MainActor
 final class SyncStateStore {
     /// `var`, weil ein Server-Wechsel den Pfad auf den neuen Namespace umlenkt.
@@ -110,7 +102,14 @@ final class SyncStateStore {
     /// läuft unbedingt, auch nach einem korrupten/fehlenden Snapshot).
     private var lastPersisted: SyncState?
 
-    init(filename: String = "syncstate.json") {
+    nonisolated static let defaultFilename = "syncstate.json"
+    /// Eigener Zustand für den Ersatzspeicher (`InMemoryLocalStore`): er zieht
+    /// seinen Spiegel selbst. Teilte er sich Cursor und Basen mit der Datenbank,
+    /// stünden diese nach dem nächsten normalen Start VOR deren Inhalt — ein Push
+    /// überschriebe dann neuere Server-Stände ohne 409.
+    nonisolated static let fallbackFilename = "syncstate-fallback.json"
+
+    init(filename: String = SyncStateStore.defaultFilename) {
         self.filename = filename
         AppSupport.migrateLegacyFileIfNeeded(named: filename)
         self.url = AppSupport.serverDir().appendingPathComponent(filename)
@@ -119,9 +118,8 @@ final class SyncStateStore {
 
     /// Lädt den Snapshot defensiv: Eine fehlende Datei ist der Normalfall
     /// (Erststart) → leerer Zustand, kommentarlos. Eine VORHANDENE, aber nicht
-    /// dekodierbare Datei ist dagegen ein echter Fehler: Cursor + ISO-Basen sind
-    /// die Push-Koordinaten — geht das verloren, droht ein Voll-Pull oder ein
-    /// Push gegen die falsche Basis. Darum die korrupte Datei NICHT überschreiben,
+    /// dekodierbare Datei ist dagegen ein echter Fehler: geht der Cursor verloren,
+    /// folgt ein Voll-Pull. Darum die korrupte Datei NICHT überschreiben,
     /// sondern als `.corrupt`-Sidecar wegsichern (forensisch + Recovery von Hand)
     /// und den Vorfall loggen, statt ihn still zu verschlucken.
     private static func loadState(from url: URL) -> SyncState {
@@ -141,7 +139,7 @@ final class SyncStateStore {
     }
 
     /// Server-Wechsel: Pfad auf den Namespace des aktuellen Servers umlenken und
-    /// den Zustand (Buch-IDs/Cursor/Basen) des neuen Servers laden. Verwirft den
+    /// den Zustand (Buch-IDs/Cursor/Konflikte) des neuen Servers laden. Verwirft den
     /// In-Memory-Zustand des alten Servers, ohne dessen Datei zu löschen
     /// (Rückwechsel behält den Cursor).
     func reloadForCurrentServer() {
@@ -185,9 +183,8 @@ final class SyncStateStore {
                 try data.write(to: url, options: .atomic)
             } catch {
                 // Schreibfehler (Platte voll/Permissions) nicht still schlucken:
-                // sonst läuft der In-Memory-Zustand weiter, während die Cursor/
-                // Basen auf der Platte veralten — beim nächsten Start unbemerkt
-                // ein Voll-Pull oder Push gegen alte Basis.
+                // sonst läuft der In-Memory-Zustand weiter, während die Cursor auf
+                // der Platte veralten — beim nächsten Start unbemerkt mehr Pull.
                 syncStateLog.error("SyncState-Persistenz fehlgeschlagen: \(error.localizedDescription, privacy: .public)")
             }
         }

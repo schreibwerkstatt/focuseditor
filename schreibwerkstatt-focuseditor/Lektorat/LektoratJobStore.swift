@@ -19,11 +19,12 @@
 //
 
 import Foundation
-import Combine
+import Observation
 import OSLog
 
+@Observable
 @MainActor
-final class LektoratJobStore: ObservableObject {
+final class LektoratJobStore {
 
     /// Zustand EINES Lektorats-Laufs. `preparing` = Draft sichern + Push,
     /// `running` = Server-Job läuft (Fortschritt 0…1), `done`/`failed` = Banner.
@@ -35,12 +36,12 @@ final class LektoratJobStore: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var phase: Phase = .idle
+    private(set) var phase: Phase = .idle
     /// Seite/Buch des laufenden bzw. letzten Laufs — trägt den Banner-Text und
     /// den Deep-Link in die Web-App (dort stehen die Beanstandungen).
-    @Published private(set) var pageId: Int?
-    @Published private(set) var bookId: Int?
-    @Published private(set) var pageName: String?
+    private(set) var pageId: Int?
+    private(set) var bookId: Int?
+    private(set) var pageName: String?
 
     /// Läuft gerade ein Lauf? (Knopf zeigt dann Spinner + „Abbrechen".)
     var isBusy: Bool {
@@ -85,11 +86,11 @@ final class LektoratJobStore: ObservableObject {
     /// erst lokal, dann Server). Injiziert, damit der Store weder Bridge noch
     /// SyncEngine kennt (und in Tests ohne beides läuft).
     private let prepare: () async -> Void
-    private var runTask: Task<Void, Never>?
+    @ObservationIgnored private var runTask: Task<Void, Never>?
     /// Zählt bei jedem Start, Abbruch und Reset hoch (s. `run`).
-    private var runGeneration = 0
+    @ObservationIgnored private var runGeneration = 0
     /// Job-ID des laufenden Server-Jobs (für „Abbrechen" via `DELETE /jobs/:id`).
-    private var activeJobId: String?
+    @ObservationIgnored private var activeJobId: String?
     private let log = AppLog.lektorat
 
     init(api: APIClient?,
@@ -250,19 +251,8 @@ final class LektoratJobStore: ObservableObject {
     /// Server-/Transport-Fehler in eine Meldung übersetzen, die dem Nutzer sagt,
     /// was zu tun ist (403 = fehlende Lektorats-Rolle, 404 = Seite/Buch weg).
     private static func message(for error: Error) -> String {
-        guard let authError = error as? AuthError else {
-            return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-        }
-        switch authError {
-        case .network:
-            return t("lektorat.err.offline")
-        case .server(let status, _, _) where status == 403:
-            return t("lektorat.err.forbidden")
-        case .server(let status, _, _) where status == 404:
-            return t("lektorat.err.notFound")
-        default:
-            return authError.errorDescription ?? t("lektorat.err.generic")
-        }
+        error.userMessage(offline: t("lektorat.err.offline"), forbidden: t("lektorat.err.forbidden"),
+                          notFound: t("lektorat.err.notFound"), otherwise: t("lektorat.err.generic"))
     }
 }
 

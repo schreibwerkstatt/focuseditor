@@ -66,7 +66,12 @@ struct FocusWebView: NSViewRepresentable {
         webView.onSynonyms = { [bridge] point in
             Task { await bridge.openSynonyms(at: point) }
         }
-        Self.makeTransparent(webView)
+        // Brand-Fläche statt weissem Blitz beim Laden — nur mit öffentlicher API
+        // (der App-Store-Build verträgt kein privates `drawsBackground`): die
+        // Fläche unter der Seite einfärben und die WebView erst zeigen, wenn das
+        // Dokument steht. Danach malt das `index.html` seinen Hintergrund selbst.
+        webView.underPageBackgroundColor = NSColor(BrandColor.bg)
+        context.coordinator.hideUntilLoaded(webView)
         webView.navigationDelegate = context.coordinator
         context.coordinator.reload = { [self] webView in self.load(into: webView) }
         #if DEBUG
@@ -86,18 +91,6 @@ struct FocusWebView: NSViewRepresentable {
         // Statisches lokales Bundle — kein dynamisches Reload nötig.
     }
 
-    /// Schaltet den opaken WKWebView-Hintergrund aus, damit die Brand-Fläche
-    /// (BrandColor.bg) durchscheint. Es gibt KEINE öffentliche API dafür — die
-    /// `drawsBackground`-Property ist privat und nur über KVC erreichbar. Der
-    /// Zugriff ist gegen ein künftig fehlendes Setter-Selektor abgesichert
-    /// (degradiert dann still zu opakem Weiss, statt zu crashen). Bewusst
-    /// akzeptiert: Distribution läuft über Sparkle/Notarization, nicht den
-    /// App Store (CLAUDE.md Roadmap 5).
-    private static func makeTransparent(_ webView: WKWebView) {
-        guard webView.responds(to: Selector(("setDrawsBackground:"))) else { return }
-        webView.setValue(false, forKey: "drawsBackground")
-    }
-
     /// Liegt im Cache ein bootfähiges Bundle (index.html)?
     private var hasBundle: Bool {
         FileManager.default.fileExists(atPath: webRoot.appendingPathComponent("index.html").path)
@@ -105,6 +98,7 @@ struct FocusWebView: NSViewRepresentable {
 
     /// Lädt das gecachte Editor-Bundle über das eigene Scheme, sonst die Dev-Harness.
     private func load(into webView: WKWebView) {
+        bridge.documentWillLoad()
         if hasBundle {
             webView.load(URLRequest(url: AppScheme.indexURL))
         } else {
@@ -121,6 +115,30 @@ struct FocusWebView: NSViewRepresentable {
         /// Neustart-Schleife, falls das Bundle den Prozess beim Boot selbst
         /// zum Absturz bringt.
         private var recentCrashes: [Date] = []
+
+        /// Blendet die WebView aus, bis das Dokument geladen ist. Spätestens nach
+        /// einer Sekunde erscheint sie in jedem Fall — ein hängendes Laden darf
+        /// die Schreibfläche nicht unsichtbar lassen.
+        func hideUntilLoaded(_ webView: WKWebView) {
+            webView.alphaValue = 0
+            Task { [weak webView] in
+                try? await Task.sleep(for: .seconds(1))
+                webView?.alphaValue = 1
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            webView.alphaValue = 1
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            webView.alphaValue = 1
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                     withError error: Error) {
+            webView.alphaValue = 1
+        }
 
         /// Der WebContent-Prozess ist abgestürzt oder wurde vom System beendet
         /// (Speicherdruck). Die Schreibfläche ist dann leer, die Bridge hielte
@@ -150,7 +168,7 @@ struct FocusWebView: NSViewRepresentable {
         // bräuchte zusätzlich einen WKUIDelegate, und `.cancel` erstickt ihn ohnehin.
         func webView(_ webView: WKWebView,
                      decidePolicyFor navigationAction: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                     decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
             let url = navigationAction.request.url
             let scheme = url?.scheme?.lowercased()
             // Kein `file`: die Dev-Harness läuft auf `about:` (loadHTMLString

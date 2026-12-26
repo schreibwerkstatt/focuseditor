@@ -2,12 +2,11 @@
 //  WebAssetsSyntaxTests.swift
 //  schreibwerkstatt-focuseditorTests
 //
-//  Syntax-Guard für den Client-Glue: der Boot-/Bridge-Code lebt als Swift-
-//  String-Literal in WebAssets+IndexHTML/-BridgeFacade/-DevHarness — über 1000
-//  Zeilen JavaScript, die der Swift-Compiler als reinen Text durchwinkt. Ein
-//  fehlendes `}`, ein Tippfehler im Bezeichner, eine verirrte Swift-String-
-//  Interpolation: alles fällt erst zur Laufzeit in der WKWebView auf, und dort
-//  still (der Boot bricht ab, die Schreibfläche bleibt leer).
+//  Syntax-Guard für den Client-Glue in `Web/Glue/`: über 1000 Zeilen JavaScript,
+//  die kein Compiler sieht. Ein fehlendes `}`, eine verirrte Swift-Interpolation
+//  in der `index.html`: alles fiele erst zur Laufzeit in der WKWebView auf, und
+//  dort still (der Boot bricht ab, die Schreibfläche bleibt leer). Die Fragmente
+//  sind einzeln kein gültiges Modul, darum geprüft im zusammengesetzten Ergebnis.
 //
 //  Die übrigen `WebAssetsTests` prüfen `contains("…")` — sie sichern, dass die
 //  richtigen Vertragspunkte DRINSTEHEN, nicht dass das Ganze parst. Genau diese

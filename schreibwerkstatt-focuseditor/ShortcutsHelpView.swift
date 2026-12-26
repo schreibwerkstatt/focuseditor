@@ -74,9 +74,6 @@ private struct ShortcutSectionView: View {
 }
 
 struct ShortcutsHelpView: View {
-    /// Sprachwechsel rendert die Hilfe neu (eigenes Fenster).
-    @EnvironmentObject private var loc: LocalizationController
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
@@ -99,5 +96,4 @@ struct ShortcutsHelpView: View {
 
 #Preview {
     ShortcutsHelpView()
-        .environmentObject(LocalizationController())
 }

@@ -10,11 +10,10 @@
 
 import Foundation
 import Network
-import Combine
 
 @MainActor
-final class Reachability: ObservableObject {
-    @Published private(set) var isOnline: Bool = false
+final class Reachability {
+    private(set) var isOnline: Bool = false
 
     /// Wird bei jeder Statusänderung mit dem neuen Wert aufgerufen.
     var onChange: ((Bool) -> Void)?

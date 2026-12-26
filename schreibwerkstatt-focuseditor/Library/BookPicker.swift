@@ -10,7 +10,7 @@
 import SwiftUI
 
 struct BookPicker: View {
-    @EnvironmentObject private var library: LibraryStore
+    @Environment(LibraryStore.self) private var library
 
     var body: some View {
         Menu {

@@ -40,6 +40,100 @@ final class GRDBLocalStoreTests: XCTestCase {
         try GRDBLocalStore(url: dbURL)
     }
 
+    // MARK: - Übernahme aus dem Ersatzspeicher
+
+    /// Ganzer Weg: im Ersatzspeicher tippen, neu laden, in die Datenbank holen.
+    func testFallbackTextIsImportedWithBaseAndAncestor() async throws {
+        let file = dbURL.deletingPathExtension().appendingPathExtension("json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let fallback = InMemoryLocalStore(snapshotURL: file)
+        try await fallback.applyServerPage(id: "1", html: "<p>Server neu</p>", pageName: "Eins",
+                                           bookId: 7, chapterId: 3, serverUpdatedAtMillis: 2_000)
+        _ = try await fallback.save(id: "1", html: "<p>getippt</p>", baseUpdatedAt: nil)
+
+        let store = try makeStore()
+        try await store.applyServerPage(id: "1", html: "<p>Server alt</p>", pageName: "Eins",
+                                        bookId: 7, chapterId: 3, serverUpdatedAtMillis: 1_000)
+        let snapshot = try XCTUnwrap(FallbackSnapshot.load(from: file))
+        let rest = try await store.importFallback(snapshot)
+        try rest.replace(at: file)
+
+        let page = try await store.page(id: "1")
+        XCTAssertEqual(page?.html, "<p>getippt</p>")
+        XCTAssertEqual(page?.baseUpdatedAt, 2_000)
+        XCTAssertEqual(page?.bookId, 7)
+        let ancestor = try await store.serverBaseHtml(id: "1")
+        XCTAssertEqual(ancestor, "<p>Server neu</p>")
+        let outbox = try await store.pendingOutbox()
+        XCTAssertEqual(outbox.map(\.html), ["<p>getippt</p>"], "geht beim nächsten Sync raus")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "alles übernommen → Datei weg")
+    }
+
+    /// Zwei ungepushte Fassungen: die der Datenbank bleibt, die andere wartet in
+    /// der Datei — keine überschreibt die andere.
+    func testFallbackImportDefersCollidingEdit() async throws {
+        let store = try makeStore()
+        _ = try await store.save(id: "1", html: "<p>Datenbank</p>", baseUpdatedAt: nil)
+        let entry = OutboxEntry(pageId: "1", html: "<p>Ersatz</p>", baseUpdatedAt: nil, queuedAt: 5)
+        let rest = try await store.importFallback(
+            FallbackSnapshot(pages: [], outbox: [entry], ancestors: ["1": "<p>alt</p>"]))
+
+        let page = try await store.page(id: "1")
+        XCTAssertEqual(page?.html, "<p>Datenbank</p>")
+        XCTAssertEqual(rest.outbox.map(\.html), ["<p>Ersatz</p>"])
+        XCTAssertEqual(rest.ancestors, ["1": "<p>alt</p>"])
+    }
+
+    /// Zurückgestellter Text kommt nach dem Push der hiesigen Fassung mit SEINER
+    /// Basis herein. Mit der vorgerückten ginge er ohne 409 über sie hinweg.
+    func testDeferredFallbackTextKeepsItsOwnBase() async throws {
+        let store = try makeStore()
+        try await store.applyServerPage(id: "1", html: "<p>Server</p>", pageName: "Eins",
+                                        bookId: 7, chapterId: 3, serverUpdatedAtMillis: 1_000)
+        _ = try await store.save(id: "1", html: "<p>Datenbank</p>", baseUpdatedAt: nil)
+        let entry = OutboxEntry(pageId: "1", html: "<p>Ersatz</p>", baseUpdatedAt: 500, queuedAt: 5)
+        let rest = try await store.importFallback(
+            FallbackSnapshot(pages: [], outbox: [entry], ancestors: ["1": "<p>alt</p>"],
+                             baseISOs: ["1": "ISO-alt"]))
+        XCTAssertEqual(rest.baseISOs, ["1": "ISO-alt"], "die Basis wartet mit dem Text")
+
+        let outbox = try await store.pendingOutbox()
+        let pending = try XCTUnwrap(outbox.first)
+        try await store.markPushed(pending, stamp: ServerStamp(iso: "ISO-neu", millis: 2_000))
+        let again = try await store.importFallback(rest)
+
+        XCTAssertTrue(again.outbox.isEmpty)
+        let page = try await store.page(id: "1")
+        XCTAssertEqual(page?.html, "<p>Ersatz</p>")
+        let base = try await store.syncBase(id: "1")
+        XCTAssertEqual(base.iso, "ISO-alt", "alte Basis → Push läuft in 409 → Merge")
+        XCTAssertEqual(base.ancestor, "<p>alt</p>")
+    }
+
+    /// Ohne mitgebrachte ISO-Basis (Alt-Datei) bleibt keine hiesige stehen.
+    func testFallbackImportWithoutBaseClearsLocalBase() async throws {
+        let store = try makeStore()
+        try await store.applyServerPage(id: "1", html: "<p>Server</p>", pageName: "Eins",
+                                        bookId: 7, chapterId: 3, serverUpdatedAtMillis: 1_000)
+        let entry = OutboxEntry(pageId: "1", html: "<p>Ersatz</p>", baseUpdatedAt: 500, queuedAt: 5)
+        _ = try await store.importFallback(FallbackSnapshot(pages: [], outbox: [entry]))
+        let base = try await store.syncBase(id: "1")
+        XCTAssertNil(base.iso)
+        XCTAssertNil(base.ancestor)
+    }
+
+    /// Schreibfehler im Ersatzspeicher ist kein gelungener Save.
+    func testFallbackSaveThrowsWhenFileIsNotWritable() async throws {
+        let missing = dbURL.appendingPathComponent("gibt/es/nicht.json")
+        let fallback = InMemoryLocalStore(snapshotURL: missing)
+        do {
+            _ = try await fallback.save(id: "1", html: "<p>x</p>", baseUpdatedAt: nil)
+            XCTFail("muss werfen")
+        } catch {}
+        let pending = try await fallback.pendingOutbox()
+        XCTAssertTrue(pending.isEmpty)
+    }
+
     // MARK: - Migration / Persistenz
 
     func testMigrationsRunAndDataSurvivesReopen() async throws {
@@ -139,7 +233,7 @@ final class GRDBLocalStoreTests: XCTestCase {
         let store = try makeStore()
         let first = try await store.save(id: "1", html: "<p>A</p>", baseUpdatedAt: nil)
         let entry = try await store.pendingOutbox()[0]
-        _ = try await store.markPushed(id: "1", queuedAt: entry.queuedAt, serverUpdatedAtMillis: 9_000)
+        _ = try await store.markPushed(entry, stamp: .test(9_000))
         let afterPush = try await store.pendingOutbox()
         XCTAssertTrue(afterPush.isEmpty)
 
@@ -171,16 +265,17 @@ final class GRDBLocalStoreTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(5))
         _ = try await store.save(id: "1", html: "<p>A+</p>", baseUpdatedAt: nil)
 
-        let ack = try await store.markPushed(id: "1", queuedAt: pushed.queuedAt, serverUpdatedAtMillis: 9_000)
+        let ack = try await store.markPushed(pushed, stamp: .test(9_000))
         XCTAssertFalse(ack, "der Eintrag hat sich seit dem Push geändert → nicht quittieren")
         let stillQueued = try await store.pendingOutbox()
         XCTAssertEqual(stillQueued.count, 1, "die neuere Änderung bleibt in der Queue")
-        let unchanged = try await store.page(id: "1")
-        XCTAssertEqual(unchanged?.baseUpdatedAt, 100, "die Basis darf nicht vorrücken")
+        // Der Server hält jetzt „A" — das ist die Basis der neueren Änderung.
+        let base = try await store.syncBase(id: "1")
+        XCTAssertEqual(base, SyncBase(iso: ServerStamp.test(9_000).iso, ancestor: "<p>A</p>"))
 
         // Der aktuelle Eintrag lässt sich sehr wohl quittieren.
         let current = try await store.pendingOutbox()[0]
-        let ack2 = try await store.markPushed(id: "1", queuedAt: current.queuedAt, serverUpdatedAtMillis: 9_500)
+        let ack2 = try await store.markPushed(current, stamp: .test(9_500))
         XCTAssertTrue(ack2)
         let drained = try await store.pendingOutbox()
         XCTAssertTrue(drained.isEmpty)
@@ -215,7 +310,7 @@ final class GRDBLocalStoreTests: XCTestCase {
 
         // Nach dem Quittieren ist die Seite sauber → Server-Stand darf greifen.
         let entry = try await store.pendingOutbox()[0]
-        _ = try await store.markPushed(id: "1", queuedAt: entry.queuedAt, serverUpdatedAtMillis: 4_000)
+        _ = try await store.markPushed(entry, stamp: .test(4_000))
         let applied2 = try await store.applyServerPageIfClean(id: "1", html: "<p>Server</p>", pageName: nil,
                                                               bookId: nil, chapterId: nil,
                                                               serverUpdatedAtMillis: 5_000)
@@ -368,6 +463,7 @@ final class GRDBLocalStoreTests: XCTestCase {
         XCTAssertTrue(cleared.isEmpty, "ohne Zählwerte liefert der Store nichts (Picker zeigt „—“)")
 
         let reopened = try makeStore()
+        await reopened.waitForMaintenance()
         let filled = try await reopened.pageStats(bookId: nil)
         XCTAssertEqual(filled["1"]?.words, 2)
     }
@@ -379,5 +475,75 @@ final class GRDBLocalStoreTests: XCTestCase {
         try await store.deletePage(id: "1")
         let stats = try await store.pageStats(bookId: nil)
         XCTAssertTrue(stats.isEmpty)
+    }
+
+    // MARK: - Push-Basis
+
+    /// „Server übernehmen" ersetzt nur den Stand, den der Nutzer gesehen hat: wer
+    /// inzwischen weitergetippt hat, behält Text, Outbox und Basis.
+    func testAdoptServerPageRefusesWhenTextMovedOn() async throws {
+        let store = try makeStore()
+        try await store.applyServerPage(ServerPage(id: "1", html: "<p>alt</p>", stamp: .test(1)))
+        _ = try await store.save(id: "1", html: "<p>lokal</p>", baseUpdatedAt: nil)
+        let seen = try await store.outboxEntry(id: "1")?.queuedAt
+        let server = ServerPage(id: "1", html: "<p>server</p>", stamp: .test(2))
+
+        let stale = try await store.adoptServerPage(server, replacing: (seen ?? 0) - 1)
+        XCTAssertFalse(stale)
+        let kept = try await store.page(id: "1"), keptBase = try await store.syncBase(id: "1")
+        XCTAssertEqual(kept?.html, "<p>lokal</p>")
+        XCTAssertEqual(keptBase, SyncBase(iso: "iso-1", ancestor: "<p>alt</p>"))
+
+        let adopted = try await store.adoptServerPage(server, replacing: seen)
+        XCTAssertTrue(adopted)
+        let page = try await store.page(id: "1"), base = try await store.syncBase(id: "1")
+        let pending = try await store.pendingCount()
+        XCTAssertEqual(page?.html, "<p>server</p>")
+        XCTAssertEqual(base, SyncBase(iso: "iso-2", ancestor: "<p>server</p>"))
+        XCTAssertEqual(pending, 0)
+    }
+
+    /// Umbenennen rückt die Basis nur vor, wenn der Server-Text unser Ancestor ist.
+    /// Sonst überschriebe der nächste Push eine fremde Änderung ohne 409.
+    func testRenameAdvancesBaseOnlyForKnownText() async throws {
+        let store = try makeStore()
+        try await store.applyServerPage(ServerPage(id: "1", html: "<p>a</p>", stamp: .test(1)))
+
+        try await store.renamePage(id: "1", name: "Neu", stamp: .test(2), serverHtml: "<p>fremd</p>")
+        var base = try await store.syncBase(id: "1")
+        XCTAssertEqual(base.iso, "iso-1")
+
+        try await store.renamePage(id: "1", name: "Neuer", stamp: .test(3), serverHtml: "<p>a</p>")
+        base = try await store.syncBase(id: "1")
+        XCTAssertEqual(base.iso, "iso-3")
+        let hits = try await store.searchContent(query: "neuer", bookId: nil)
+        XCTAssertEqual(hits, ["1"], "der neue Name ist suchbar")
+    }
+
+    func testLegacyBasesNeverReplaceNewerOnes() async throws {
+        let store = try makeStore()
+        try await store.applyServerPage(ServerPage(id: "1", html: "<p>a</p>", stamp: .test(5)))
+        try await store.importLegacyBases(isos: ["1": "alt", "99": "alt"], ancestors: ["1": "<p>alt</p>"])
+        let base = try await store.syncBase(id: "1")
+        XCTAssertEqual(base, SyncBase(iso: "iso-5", ancestor: "<p>a</p>"))
+    }
+
+    /// v8 leert den Volltext-Index; die Wartung beim Öffnen baut ihn wieder auf.
+    func testSearchIndexIsRebuiltOnOpen() async throws {
+        do {
+            let store = try makeStore()
+            try await store.applyServerPage(ServerPage(id: "1", html: "<p>Tom &amp; Jerry</p>", stamp: .test(1)))
+            await store.waitForMaintenance()
+        }
+        var config = Configuration()
+        config.busyMode = .timeout(5)   // die erste Verbindung schliesst sich gerade
+        let queue = try DatabaseQueue(path: dbURL.path, configuration: config)
+        try await queue.write { try $0.execute(sql: "DELETE FROM page_fts") }
+        try queue.close()
+
+        let store = try makeStore()
+        await store.waitForMaintenance()
+        let hits = try await store.searchContent(query: "jerry", bookId: nil)
+        XCTAssertEqual(hits, ["1"])
     }
 }

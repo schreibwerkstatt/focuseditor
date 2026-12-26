@@ -24,7 +24,7 @@ final class SyncStateTests: XCTestCase {
         { "bookIds": [1, 2], "serverBaseISO": { "5": "2026-06-14T10:00:00.000Z" } }
         """#)
         XCTAssertEqual(s.bookIds, [1, 2])
-        XCTAssertEqual(s.serverBaseISO["5"], "2026-06-14T10:00:00.000Z")
+        XCTAssertEqual(s.legacyBaseISO["5"], "2026-06-14T10:00:00.000Z")
         XCTAssertTrue(s.legacyServerBaseHtml.isEmpty, "fehlendes Feld → leer, nicht Decode-Fehler")
         XCTAssertTrue(s.cursors.isEmpty)
     }
@@ -34,13 +34,13 @@ final class SyncStateTests: XCTestCase {
         let s = try decode("{}")
         XCTAssertTrue(s.bookIds.isEmpty)
         XCTAssertTrue(s.cursors.isEmpty)
-        XCTAssertTrue(s.serverBaseISO.isEmpty)
+        XCTAssertTrue(s.legacyBaseISO.isEmpty)
         XCTAssertTrue(s.legacyServerBaseHtml.isEmpty)
     }
 
     /// Der Merge-Ancestor liegt seit Build 22 als Spalte `page.serverBaseHtml` im
     /// Store, NICHT mehr im Snapshot. Alt-Snapshots müssen ihn noch hergeben
-    /// (`SyncEngine.migrateLegacyAncestors` zieht ihn um) — aber er darf NIE wieder
+    /// (`SyncEngine.migrateLegacyBases` zieht ihn um) — aber er darf NIE wieder
     /// mitgeschrieben werden: genau das liess die Datei auf 20 MB wachsen, die bei
     /// jeder Mutation komplett neu kodiert wurde (~50 % CPU alle ~5 s).
     func testLegacyAncestorIsReadButNeverWrittenBack() throws {
@@ -64,13 +64,13 @@ final class SyncStateTests: XCTestCase {
         var s = SyncState()
         s.bookIds = [7]
         s.cursors = [7: SyncCursorDTO(since: "2026-06-14T09:00:00.000Z", since_id: 3)]
-        s.serverBaseISO = ["10": "2026-06-14T10:00:00.000Z"]
+        s.legacyBaseISO = ["10": "2026-06-14T10:00:00.000Z"]
 
         let data = try JSONEncoder().encode(s)
         let back = try JSONDecoder().decode(SyncState.self, from: data)
 
         XCTAssertEqual(back.bookIds, [7])
         XCTAssertEqual(back.cursors[7], SyncCursorDTO(since: "2026-06-14T09:00:00.000Z", since_id: 3))
-        XCTAssertEqual(back.serverBaseISO["10"], "2026-06-14T10:00:00.000Z")
+        XCTAssertEqual(back.legacyBaseISO["10"], "2026-06-14T10:00:00.000Z")
     }
 }

@@ -12,9 +12,6 @@
 import SwiftUI
 
 struct SettingsView: View {
-    /// Sprachwechsel rendert die Tabs neu (frische `t()`-Werte).
-    @EnvironmentObject private var loc: LocalizationController
-
     var body: some View {
         TabView {
             GeneralSettingsTab()

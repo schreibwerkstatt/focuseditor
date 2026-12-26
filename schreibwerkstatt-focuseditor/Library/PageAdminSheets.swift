@@ -18,11 +18,11 @@ import SwiftUI
 // MARK: - Neue Seite
 
 struct NewPageSheet: View {
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var pageAdmin: PageAdminController
+    @Environment(LibraryStore.self) private var library
+    @Environment(PageAdminController.self) private var pageAdmin
     /// Netzlage — eine neue Seite braucht den Server (POST); der Hinweis
     /// erscheint VOR dem Tippen des Namens, nicht als Fehler danach.
-    @EnvironmentObject private var sync: SyncEngine
+    @Environment(SyncEngine.self) private var sync
 
     let onClose: () -> Void
 
@@ -104,7 +104,7 @@ struct NewPageSheet: View {
 // MARK: - Umbenennen
 
 struct RenamePageSheet: View {
-    @EnvironmentObject private var pageAdmin: PageAdminController
+    @Environment(PageAdminController.self) private var pageAdmin
 
     let page: PagePickerRow
     let onClose: () -> Void

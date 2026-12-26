@@ -4,142 +4,23 @@
 //
 //  Unit-Tests der Bridge-Dispatch (`EditorBridge.route`) — die EINZIGE
 //  Kopplungsschicht WebView ⇄ Swift-Kern. Treibt die Ops direkt (ohne WebView/
-//  `WKScriptMessage`/Netz) gegen einen reinen In-Memory-`FakeLocalStore`.
+//  `WKScriptMessage`/Netz) gegen einen reinen In-Memory-`FakeStore`.
 //
 //  Non-hosted Logic-Bundle: EditorBridge + Abhängigkeiten (LocalStore,
 //  EditorCoordinating, TypographyController, FocusController) sind direkt Mitglied
 //  dieses Targets (kein @testable import). Der Store hier ist BEWUSST nicht
 //  `InMemoryLocalStore` — der schriebe einen JSON-Snapshot nach Application
 //  Support (Pfad der echten App) und wäre damit weder deterministisch noch
-//  nebenwirkungsfrei. `FakeLocalStore` hält alles im Speicher.
+//  nebenwirkungsfrei. `FakeStore` hält alles im Speicher.
 //
 
 import XCTest
 
-/// Reiner In-Memory-Spiegel für die Tests — kein Disk-I/O, kein AppSupport.
-@MainActor
-private final class FakeLocalStore: LocalStore {
-    var pages: [String: StoredPage] = [:]
-    var outbox: [String: OutboxEntry] = [:]
-    /// Merge-Ancestor je Seite (früher `SyncState.serverBaseHtml`).
-    var ancestors: [String: String] = [:]
-    /// Monoton hochgezählter „Server-Stempel“ (Epoch-ms-Ersatz) für deterministische
-    /// `updatedAt`-Werte ohne Uhr.
-    private var clock: Double = 1000
-
-    private func tick() -> Double { clock += 1; return clock }
-
-    func page(id: String) async throws -> StoredPage? { pages[id] }
-
-    func list(bookId: Int?) async throws -> [PageSummary] {
-        pages.values
-            .filter { bookId == nil || $0.bookId == bookId }
-            .map { PageSummary(id: $0.id, title: $0.title, pageName: $0.pageName,
-                               bookId: $0.bookId, chapterId: $0.chapterId, updatedAt: $0.updatedAt) }
-            .sorted { $0.updatedAt > $1.updatedAt }
-    }
-
-    func save(id: String, html: String, baseUpdatedAt: Double?) async throws -> StoredPage {
-        // No-op-Guard wie die echten Stores: inhaltsgleicher Save erzeugt keinen
-        // neuen Outbox-Eintrag.
-        if let existing = pages[id], existing.html == html { return existing }
-        let now = tick()
-        let page = StoredPage(id: id, html: html, title: PageTitle.derive(from: html),
-                              pageName: pages[id]?.pageName, bookId: pages[id]?.bookId,
-                              chapterId: pages[id]?.chapterId, updatedAt: now,
-                              baseUpdatedAt: baseUpdatedAt ?? pages[id]?.baseUpdatedAt)
-        pages[id] = page
-        outbox[id] = .queued(pageId: id, html: html, baseUpdatedAt: page.baseUpdatedAt, queuedAt: now,
-                             replacing: outbox[id])
-        return page
-    }
-
-    func searchContent(query: String, bookId: Int?) async throws -> [String] {
-        let terms = query.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard !terms.isEmpty else { return [] }
-        return pages.values
-            .filter { bookId == nil || $0.bookId == bookId }
-            .filter { p in
-                let hay = PageText.plain(html: p.html, pageName: p.pageName).lowercased()
-                return terms.allSatisfy { hay.contains($0) }
-            }
-            .sorted { $0.updatedAt > $1.updatedAt }
-            .map(\.id)
-    }
-
-    func pageStats(bookId: Int?) async throws -> [String: PageStats] {
-        var out: [String: PageStats] = [:]
-        for page in pages.values where bookId == nil || page.bookId == bookId {
-            out[page.id] = PageMetrics.counts(html: page.html)
-        }
-        return out
-    }
-
-    func pendingOutbox() async throws -> [OutboxEntry] {
-        outbox.values.sorted { $0.queuedAt < $1.queuedAt }
-    }
-
-    @discardableResult
-    func markPushed(id: String, queuedAt: Double, serverUpdatedAtMillis: Double) async throws -> Bool {
-        guard let e = outbox[id], e.queuedAt == queuedAt else { return false }
-        outbox[id] = nil
-        pages[id]?.baseUpdatedAt = serverUpdatedAtMillis
-        return true
-    }
-
-    func markSaveIdSent(pageId: String, queuedAt: Double) async throws -> OutboxEntry? {
-        guard let e = outbox[pageId], e.queuedAt == queuedAt else { return nil }
-        outbox[pageId] = e.markingSent()
-        return outbox[pageId]
-    }
-
-    func forgetSaveIds(_ ids: [String], pageId: String) async throws {
-        outbox[pageId] = outbox[pageId]?.forgetting(ids)
-    }
-
-    func applyServerPage(id: String, html: String, pageName: String?, bookId: Int?,
-                         chapterId: Int?, serverUpdatedAtMillis: Double) async throws {
-        pages[id] = StoredPage(id: id, html: html, title: PageTitle.derive(from: html),
-                               pageName: pageName, bookId: bookId, chapterId: chapterId,
-                               updatedAt: serverUpdatedAtMillis, baseUpdatedAt: serverUpdatedAtMillis)
-    }
-
-    @discardableResult
-    func applyServerPageIfClean(id: String, html: String, pageName: String?, bookId: Int?,
-                                chapterId: Int?, serverUpdatedAtMillis: Double) async throws -> Bool {
-        if outbox[id] != nil { return false }
-        try await applyServerPage(id: id, html: html, pageName: pageName, bookId: bookId,
-                                  chapterId: chapterId, serverUpdatedAtMillis: serverUpdatedAtMillis)
-        return true
-    }
-
-    func serverBaseHtml(id: String) async throws -> String? { ancestors[id] }
-
-    func setServerBaseHtml(_ html: String?, id: String) async throws {
-        guard pages[id] != nil else { return }
-        ancestors[id] = html
-    }
-
-    func deletePage(id: String) async throws { pages[id] = nil; outbox[id] = nil; ancestors[id] = nil }
-
-    func pageIdsWithoutBook() async throws -> [String] {
-        pages.values.filter { $0.bookId == nil }.map(\.id)
-    }
-
-    func assignBook(pageId: String, bookId: Int, chapterId: Int?) async throws {
-        guard pages[pageId] != nil else { return }
-        pages[pageId]?.bookId = bookId
-        if let chapterId { pages[pageId]?.chapterId = chapterId }
-    }
-
-    func switchToCurrentServer() async throws {}
-}
-
 @MainActor
 final class EditorBridgeTests: XCTestCase {
 
-    private func makeBridge() -> (EditorBridge, FakeLocalStore) {
-        let store = FakeLocalStore()
+    private func makeBridge() -> (EditorBridge, FakeStore) {
+        let store = FakeStore()
         // Ohne APIClient: die Spellcheck-/Nachlade-Pfade laufen offline-still,
         // die hier getesteten lokalen Ops brauchen kein Netz.
         let bridge = EditorBridge(store: store)
@@ -166,7 +47,7 @@ final class EditorBridgeTests: XCTestCase {
         // Ersten (echten) Eintrag quittieren, dann inhaltsgleich erneut speichern.
         let pendingBefore = try await store.pendingOutbox()
         let first = try XCTUnwrap(pendingBefore.first)
-        try await store.markPushed(id: "p1", queuedAt: first.queuedAt, serverUpdatedAtMillis: 9999)
+        try await store.markPushed(first, stamp: .test(9999))
         _ = try await bridge.route(op: "save", params: ["pageId": "p1", "html": "<p>x</p>"])
         let afterPending = try await store.pendingOutbox()
         XCTAssertTrue(afterPending.isEmpty,
@@ -212,6 +93,25 @@ final class EditorBridgeTests: XCTestCase {
         // Kein lokaler Spiegel, kein APIClient → still nil (kein Fehler).
         let result = try await bridge.route(op: "load", params: ["pageId": "ghost"])
         XCTAssertNil(result)
+    }
+
+    /// Ein leerer, aber gesyncter Abschnitt ist wirklich leer → kein Netz-Umweg.
+    func testLoadReturnsEmptySyncedPageLocally() async throws {
+        let (bridge, store) = makeBridge()
+        try await store.applyServerPage(id: "p8", html: "", pageName: "Leer",
+                                        bookId: 3, chapterId: nil, serverUpdatedAtMillis: 42)
+        let result = try await bridge.route(op: "load", params: ["pageId": "p8"])
+        XCTAssertEqual((result as? [String: Any])?["html"] as? String, "")
+    }
+
+    func testOpenRefusedReachesCallbackAndRejectsUnknownReason() async throws {
+        let (bridge, _) = makeBridge()
+        var seen: [(String, OpenRefusal)] = []
+        bridge.onOpenRefused = { seen.append(($0, $1)) }
+        _ = try await bridge.route(op: "openRefused", params: ["pageId": "p1", "reason": "unavailable"])
+        _ = try await bridge.route(op: "openRefused", params: ["pageId": "p1", "reason": "quatsch"])
+        XCTAssertEqual(seen.map(\.0), ["p1"])
+        XCTAssertEqual(seen.first?.1, .unavailable)
     }
 
     func testLoadMissingPageIdThrows() async throws {

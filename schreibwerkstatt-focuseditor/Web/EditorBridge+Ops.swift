@@ -9,6 +9,7 @@
 //  Nachrichtenvertrag (JS → Swift), je `{ op, params }`:
 //    • load { pageId }                         → { id, html, updatedAt, baseUpdatedAt? }
 //    • save { pageId, html, baseUpdatedAt? }   → { id, updatedAt }
+//    • saveFailed { pageId, name?, html }      → { kept }  (letzter Save beim Verlassen gescheitert)
 //    • list { bookId? }                        → [ { id, title?, pageName?, bookId?, chapterId?, updatedAt } ]
 //    • activeBook {}                           → { bookId }  (Toolbar-Buch, Boot-Pull)
 //    • lastOpenPage { bookId? }                → { pageId }  (zuletzt geöffnet, gerätelokal)
@@ -45,9 +46,11 @@ extension EditorBridge {
         switch op {
         case "load":            return try await opLoad(params)
         case "save":            return try await opSave(params)
+        case "saveFailed":      return try await opSaveFailed(params)
         case "list":            return try await opList(params)
         case "log":             opLog(params); return nil
         case "editorState":     opEditorState(params); return nil
+        case "openRefused":     opOpenRefused(params); return nil
         case "lastOpenPage":    return opLastOpenPage(params)
         case "activeBook":      return ["bookId": Self.activeBookId as Any]
         case "reportStats":     opReportStats(params); return nil
@@ -85,8 +88,12 @@ extension EditorBridge {
 
         case "synonymsAi":
             let wort = try requireString(params, "wort", maxLength: Self.maxWordLength)
-            let satz = optString(params, "satz", maxLength: Self.maxSentenceLength) ?? wort
-            return try await synonymsAi(wort: wort, satz: satz,
+            let satz = optString(params, "satz", maxLength: Self.maxSentenceLength)
+            // Die Position gilt nur für genau diesen Satz — fällt er weg, fällt
+            // sie mit (sonst zeigte sie ins Ersatz-„Satz = Wort").
+            let offset = satz == nil ? nil : optOffset(params, "wortOffset",
+                                                       max: Self.maxSentenceLength)
+            return try await synonymsAi(wort: wort, satz: satz ?? wort, wortOffset: offset,
                                         bookId: optBookId(params, "bookId"),
                                         pageId: optPageId(params, "pageId"))
 
@@ -97,12 +104,22 @@ extension EditorBridge {
 
     // MARK: - Inhalte (local-first)
 
-    /// Seite laden. Local-first: gespiegelte Seite mit Inhalt direkt liefern;
-    /// fehlt der Spiegel (oder ist er ohne Body), online nachladen. Offline/
-    /// unbekannt → `nil` (kein Fehler — der Editor zeigt dann eine leere Seite).
+    /// Seite laden. Local-first: gespiegelte Seite direkt liefern — auch eine
+    /// LEERE, solange sie einen Server-Stempel trägt (dann ist sie wirklich leer;
+    /// frisch zieht sie `onPageOpened` im Hintergrund). Nur eine Seite, deren Body
+    /// nie geladen wurde, holt das Netz. Offline/unbekannt → `nil` (der Editor
+    /// lehnt das Öffnen dann ab, `openRefused`).
     private func opLoad(_ params: [String: Any]) async throws -> Any? {
         let pageId = try requirePageId(params)
-        if let page = try await store.page(id: pageId), !page.html.isEmpty {
+        // Wartet Text in der Notablage, gehört er in den Editor: der Spiegel hält
+        // noch den Stand davor, und ein Save darauf verlöre ihn.
+        await rescue.restore(pageId)
+        if let text = rescue.pending(pageId) {
+            let mirrored = (try? await store.page(id: pageId)) ?? nil
+            return Self.encode(text.page(over: mirrored, updatedAt: text.rescuedAt))
+        }
+        if let page = try await store.page(id: pageId),
+           !page.html.isEmpty || page.baseUpdatedAt != nil {
             return Self.encode(page)
         }
         if let page = await fetchAndMirror(pageId: pageId) {
@@ -131,10 +148,18 @@ extension EditorBridge {
             // Vorher-Stand nur für die Änderungs-Meldung: `store.save` überspringt
             // inhaltsgleiche Saves still und gibt dann die bestehende Zeile zurück.
             let previousHtml = try? await store.page(id: pageId)?.html
-            let saved = try await store.save(id: pageId, html: html, baseUpdatedAt: base)
+            let saved: StoredPage
+            if try await rescue.saveContinuation(pageId: pageId, html: html),
+               let page = try await store.page(id: pageId) {
+                saved = page
+            } else {
+                saved = try await store.save(id: pageId, html: html, baseUpdatedAt: base)
+            }
             // Erfolgreicher Save → einen zuvor gezeigten Save-Fehler-Banner lösen.
             onSaveResult?(nil)
             if previousHtml != html { onLocalChange?() }
+            // Schreiben geht wieder → wartende Texte anderer Abschnitte nachholen.
+            if rescue.hasPending { Task { await rescue.restoreAll() } }
             return ["id": saved.id, "updatedAt": saved.updatedAt]
         } catch {
             // Lokaler Save fehlgeschlagen = potenzieller Datenverlust → den
@@ -143,6 +168,22 @@ extension EditorBridge {
             onSaveResult?(error.localizedDescription)
             throw error
         }
+    }
+
+    /// Der letzte Save eines Abschnitts scheiterte beim Wechsel; der Editor zeigt
+    /// schon den nächsten, `html` ist die letzte Kopie. Darum hier KEIN Längen-Deckel:
+    /// er kann genau der Grund sein, aus dem `save` ablehnte. `kept` = liegt dauerhaft
+    /// auf der Platte; sonst warnt der Banner (`TextRescue.unsafeNotice`).
+    private func opSaveFailed(_ params: [String: Any]) async throws -> Any? {
+        let pageId = try requirePageId(params)
+        let html = try requireString(params, "html", maxLength: .max, allowEmpty: true)
+        // Gewollt abgewiesen (s. `opSave`), kein verlorener Text.
+        guard !deletedPageIds.contains(pageId) else { return ["kept": true] }
+        log.error("Letzter Save beim Verlassen gescheitert, Text abgelegt: \(pageId, privacy: .public)")
+        let kept = await rescue.keep(pageId: pageId, name: optString(params, "name"), html: html)
+        // Schon im Spiegel → der Save-Fehler-Banner ist erledigt.
+        if rescue.pending(pageId) == nil { onSaveResult?(nil) }
+        return ["kept": kept]
     }
 
     /// Seitenliste aus dem Spiegel. Optionaler Buch-Filter: nil = alle Seiten
@@ -202,6 +243,14 @@ extension EditorBridge {
             // Picker); schreibt nur beim echten Seitenwechsel.
             Self.pushRecentPageId(pageId, forBook: bookId)
         }
+    }
+
+    /// Editor hat ein `openPage` abgelehnt (s. `OpenRefusal`).
+    private func opOpenRefused(_ params: [String: Any]) {
+        guard let pageId = optPageId(params, "pageId"),
+              let reason = (params["reason"] as? String).flatMap(OpenRefusal.init) else { return }
+        log.notice("Öffnen abgelehnt (\(reason.rawValue, privacy: .public)): \(pageId, privacy: .public)")
+        onOpenRefused?(pageId, reason)
     }
 
     /// Boot-Pull: zuletzt geöffnete Seite (gerätelokal). Mit `bookId` buch-skopiert
@@ -270,58 +319,19 @@ extension EditorBridge {
     /// kommt aber sonst nur aus dem Spiegel. Ohne API/offline → der lokale
     /// (ggf. leere) Stand; der nächste Pull holt die Seite regulär nach.
     ///
-    /// Setzt die Sync-Basis (`serverBaseISO` + `serverBaseHtml`), damit der
-    /// nächste Push gegen eine gültige Basis läuft. Ohne Basis würde der Push
-    /// die Seite ewig überspringen ("keine Server-Basis, noch nicht gepullt"),
-    /// während der Pull sie ebenfalls überspringt (Outbox-Eintrag vorhanden) —
-    /// ein Deadlock. Verwirft NIE eine lokal anhängige Änderung (Datenverlust-
-    /// Schutz): liegt für die Seite ein Outbox-Eintrag vor, bleibt der lokale
-    /// Stand unangetastet.
+    /// Text und Push-Basis landen in EINER Transaktion, und nur, solange für die
+    /// Seite kein Outbox-Eintrag vorliegt (`applyServerPageIfClean`) — auch einer,
+    /// der erst während des GET entstand, bleibt unangetastet. Eine Basis ohne den
+    /// zugehörigen Text zu setzen wäre ein stilles Last-Write-Wins; diesen Fall
+    /// löst `SyncEngine.repairStalledSyncBases`.
     private func fetchAndMirror(pageId: String) async -> StoredPage? {
         guard let api else { return nil }
-        if let pending = try? await store.pendingOutbox(),
-           pending.contains(where: { $0.pageId == pageId }) {
-            return try? await store.page(id: pageId)
+        let hasLocalChange = ((try? await store.outboxEntry(id: pageId)) ?? nil) != nil
+        if !hasLocalChange,
+           let resp = try? await PagesAPI(api: api).fetch(pageId),
+           let page = resp.serverPage {
+            _ = try? await store.applyServerPageIfClean(page)
         }
-        // pageId kommt aus der (nicht vertrauenswürdigen) WebView → für den
-        // URL-Pfad kodieren. `requirePageId` hat Pfadtrenner/Steuerzeichen schon
-        // abgewiesen; das Encoding ist die zweite Schicht (Query-/Fragment-Zeichen).
-        guard let encodedId = pageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
-            return try? await store.page(id: pageId)
-        }
-        guard let resp = try? await api.send("/content/pages/\(encodedId)",
-                                             method: .GET,
-                                             decode: PushResponse.self),
-              let html = resp.html else {
-            return try? await store.page(id: pageId)
-        }
-        let ms = ISOTime.millis(resp.updated_at) ?? 0
-        // book_id/chapter_id liefert `/content/pages/:id` (noch) nicht zwingend
-        // (anders als der Sync-Pull) → ggf. nil. Dann bleibt das Buch vorerst
-        // ungesetzt; der Delete-Reconcile trägt es über den Buch-Tree nach
-        // (LocalStore.assignBook), damit die Seite nicht als Waise unsichtbar wird.
-        //
-        // Datenverlust-Schutz: der `pending`-Check oben liegt VOR dem (suspendierenden)
-        // GET — bis hierher kann ein lokaler Save einen Outbox-Eintrag angelegt haben.
-        // Darum den Server-Stand ATOMAR-bedingt schreiben (`…IfClean` prüft die Outbox
-        // in derselben Transaktion wie der Write, wie der Sync-Pull): liegt nun eine
-        // lokale Änderung vor, bleibt sie unangetastet und wir liefern den lokalen
-        // Stand zurück (der Push/409-Merge löst die Divergenz auf).
-        let applied = try? await store.applyServerPageIfClean(id: pageId, html: html,
-                                                              pageName: resp.name,
-                                                              bookId: resp.book_id, chapterId: resp.chapter_id,
-                                                              serverUpdatedAtMillis: ms)
-        // Sync-Basis setzen (Merge-Ancestor + ISO-Basis), damit der nächste Push
-        // gegen eine gültige Basis läuft — aber NUR, wenn der Server-Stand
-        // wirklich übernommen wurde. Bei `applied == false` (inzwischen eine
-        // lokale Änderung in der Outbox) wäre „Basis = Server jetzt" ein stilles
-        // Last-Write-Wins: der Push ginge ohne 409 durch und überschriebe den
-        // Server. Den Fall löst `SyncEngine.repairStalledSyncBases` sicher auf
-        // (Basis nur bei unverändertem Server, sonst Merge).
-        if applied == true {
-            try? await store.setServerBaseHtml(html, id: pageId)
-            await onSetSyncBase?(pageId, resp.updated_at, html)
-        }
-        return try? await store.page(id: pageId)
+        return (try? await store.page(id: pageId)) ?? nil
     }
 }

@@ -24,35 +24,36 @@
 
 import SwiftUI
 import AppKit
-import Combine
+import Observation
 
 /// Verwaltet das Chrome des Editor-Fensters: Ampel-Sichtbarkeit und die
 /// Reaktion auf den nativen macOS-Vollbild.
+@Observable
 @MainActor
-final class WindowChromeController: ObservableObject {
+final class WindowChromeController {
     /// True, solange das Fenster im **nativen** macOS-Vollbild ist.
-    @Published private(set) var isNativeFullscreen = false
+    private(set) var isNativeFullscreen = false
 
-    private weak var window: NSWindow?
+    @ObservationIgnored private weak var window: NSWindow?
 
     /// Native Titelleisten-Toolbar (NSTitlebarAccessory): hostet die SwiftUI-
     /// `AppToolbar` im Chrome-Bereich, damit sie auch im Vollbild bedienbar ist.
-    private var toolbarAccessory: NSTitlebarAccessoryViewController?
+    @ObservationIgnored private var toolbarAccessory: NSTitlebarAccessoryViewController?
 
     /// Gewünschte Sichtbarkeit der Toolbar — gemerkt, falls `setToolbarVisible`
     /// feuert, BEVOR der `WindowAccessor` das Accessory installiert hat (sonst
     /// bliebe die Toolbar bei diesem Race verborgen). `installToolbar` wendet ihn an.
-    private var toolbarVisible = false
+    @ObservationIgnored private var toolbarVisible = false
 
     // Beobachter für die Fenster-Notifications (Vollbild + Schliessen).
-    private var fullscreenObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var fullscreenObservers: [NSObjectProtocol] = []
 
     /// Wird gerufen, kurz bevor das Editor-Fenster schliesst (roter Ampel-Knopf).
     /// Mit dem Fenster verschwindet die WKWebView (die Bridge hält sie nur `weak`)
     /// — ein noch im Autosave-Debounce hängender Draft ginge sonst verloren. Der
     /// Hook sichert ihn local-first; das Fenster selbst lässt sich danach über
     /// „Fenster ▸ Schreibfenster" (⌘0) wieder öffnen.
-    var onWillClose: (() -> Void)?
+    @ObservationIgnored var onWillClose: (() -> Void)?
 
     private static let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
 
@@ -128,7 +129,8 @@ final class WindowChromeController: ObservableObject {
         // Dienste-Menü entfernen — für eine Ein-Seiten-Schreib-Shell ohne
         // Selektions-/Dokumentdienste sinnlos (erst hier, das App-Menü baut
         // SwiftUI nach dem ersten Fenster auf).
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
             self?.removeServicesMenu()
         }
     }

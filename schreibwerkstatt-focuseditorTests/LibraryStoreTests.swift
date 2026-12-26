@@ -18,6 +18,7 @@
 //
 
 import XCTest
+import WebKit
 
 @MainActor
 final class LibraryStoreTests: XCTestCase {
@@ -25,7 +26,7 @@ final class LibraryStoreTests: XCTestCase {
     /// Antwort-Tabelle nach Pfad (thread-sicher — der URLProtocol-Handler läuft
     /// nicht auf dem MainActor). `delay` simuliert eine langsame Route, um das
     /// Buchwechsel-Race deterministisch zu treffen.
-    private final class Routes: @unchecked Sendable {
+    private nonisolated final class Routes: @unchecked Sendable {
         private let lock = NSLock()
         private var table: [String: (status: Int, json: String, delay: TimeInterval)] = [:]
 
@@ -58,6 +59,7 @@ final class LibraryStoreTests: XCTestCase {
 
     override func tearDown() {
         MockURLProtocol.handler = nil
+        MockURLProtocol.delay = nil
         defaults.removePersistentDomain(forName: suiteName)
         defaults = nil
         store = nil
@@ -70,10 +72,10 @@ final class LibraryStoreTests: XCTestCase {
 
     private func makeStore() throws -> LibraryStore {
         let routes = self.routes
+        MockURLProtocol.delay = { routes.lookup($0.url?.path ?? "")?.delay ?? 0 }
         MockURLProtocol.handler = { req in
             let path = req.url?.path ?? ""
             guard let hit = routes.lookup(path) else { throw URLError(.cannotConnectToHost) }
-            if hit.delay > 0 { Thread.sleep(forTimeInterval: hit.delay) }
             let resp = HTTPURLResponse(url: req.url!, statusCode: hit.status,
                                        httpVersion: "HTTP/1.1", headerFields: nil)!
             return (resp, Data(hit.json.utf8))
@@ -232,6 +234,56 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(lib.openPageId, 101, "die Toolbar zeigt die Seite sofort (optimistisch)")
         // Ohne WebView liefert die Bridge false → die Anzeige muss zurückrollen.
         try await waitUntil { lib.openPageId == nil }
+    }
+
+    /// Lehnt der Editor das Öffnen ab, zeigt die Toolbar wieder die wirklich
+    /// offene Seite; „nicht verfügbar" bekommt einen Hinweis, „save" nicht (der
+    /// Save-Fehler-Banner steht schon).
+    func testRefusedOpenRestoresShownPage() async throws {
+        routes.set("/content/books", json: #"[{"id":11,"name":"A","slug":"a"}]"#)
+        routes.set("/content/books/11/tree", json: treeJSON(topPageIds: [101, 102]))
+        let lib = try makeStore()
+        await lib.loadBooks()
+        try await waitUntil { lib.pages.count == 2 }
+        bridge.applyEditorState(pageId: "101", dirty: true)
+
+        for (reason, showsNotice) in [("save", false), ("unavailable", true)] {
+            lib.openPage(lib.pages[1])
+            XCTAssertEqual(lib.openPageId, 102)
+            _ = try await bridge.route(op: "openRefused", params: ["pageId": "102", "reason": reason])
+            XCTAssertEqual(lib.openPageId, 101, reason)
+            XCTAssertTrue(lib.openPageDirty)
+            XCTAssertEqual(lib.unavailablePageName != nil, showsNotice, reason)
+        }
+        lib.dismissUnavailableNotice()
+        XCTAssertNil(lib.unavailablePageName)
+    }
+
+    /// Lässt sich die offene Seite nicht sichern, geht A→B→C zurück zu A, nicht zu
+    /// B, dessen Seiten nie offen waren.
+    func testFailedCloseReturnsToTheBookOfTheOpenPage() async throws {
+        routes.set("/content/books", json: #"[{"id":11,"name":"A","slug":"a"},{"id":22,"name":"B","slug":"b"},{"id":33,"name":"C","slug":"c"}]"#)
+        for (book, page) in [(11, 101), (22, 201), (33, 301)] {
+            routes.set("/content/books/\(book)/tree", json: treeJSON(topPageIds: [page]))
+        }
+        let lib = try makeStore()
+        await lib.loadBooks()
+        try await waitUntil { lib.pages.count == 1 }
+        // Eine echte Seite, deren Editor das Schliessen ablehnt.
+        let webView = WKWebView()
+        _ = try await webView.evaluateJavaScript("window.__focusBridge = { _closePage: async () => false }; 1")
+        bridge.webView = webView
+        bridge.applyEditorState(pageId: "101", dirty: true)
+
+        lib.selectBook(22)
+        lib.selectBook(33)
+        try await waitUntil { !lib.isSwitchingBook }
+
+        XCTAssertEqual(lib.activeBookId, 11)
+        XCTAssertEqual(lib.openPageId, 101, "die Toolbar zeigt wieder die offene Seite")
+        XCTAssertTrue(lib.openPageDirty)
+        XCTAssertEqual(lib.pages.map(\.id), [101])
+        XCTAssertEqual(lib.pickerOpenRequest, 0, "kein Picker nach abgebrochenem Wechsel")
     }
 
     // MARK: - Schreibzeit-Kontext

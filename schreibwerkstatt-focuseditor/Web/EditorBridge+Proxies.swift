@@ -27,6 +27,16 @@ extension EditorBridge {
     static let synonymPollInterval: Duration = .milliseconds(500)
     static let synonymMaxPolls = 50
 
+    /// `GET /config`. Beim Start fragen Rechtschreibung, Fokus-Stufe und Sprache
+    /// fast gleichzeitig danach → ein laufender Abruf wird geteilt.
+    private func serverConfig(_ api: APIClient) async throws -> ConfigDTO {
+        if let running = configRequest { return try await running.value }
+        let request = Task { try await api.send("/config", decode: ConfigDTO.self) }
+        configRequest = request
+        defer { if configRequest == request { configRequest = nil } }
+        return try await request.value
+    }
+
     // MARK: LanguageTool-Proxy
     //
     // Alle LT-Settings (enabled/url/picky/rules) liegen serverseitig in
@@ -44,7 +54,7 @@ extension EditorBridge {
         let i18n = Self.spellcheckI18n()
         guard let api else { return ["enabled": false, "debounceMs": 1500, "i18n": i18n] }
         do {
-            let cfg = try await api.send("/config", decode: ConfigDTO.self)
+            let cfg = try await serverConfig(api)
             let serverEnabled = cfg.languagetool?.enabled ?? false
             let debounce = cfg.languagetool?.debounceMs ?? 1500
             ltConfig = (serverEnabled, debounce)
@@ -87,8 +97,7 @@ extension EditorBridge {
     /// vorliegt. `nil` bei Netz-/Auth-Fehler oder fehlendem User-Kontext.
     func serverFocusGranularity() async -> String? {
         guard let api else { return nil }
-        let cfg = try? await api.send("/config", decode: ConfigDTO.self)
-        return cfg?.userSettings?.focus_granularity
+        return try? await serverConfig(api).userSettings?.focus_granularity
     }
 
     /// Liest die serverseitige UI-Sprache aus `/config`
@@ -98,8 +107,7 @@ extension EditorBridge {
     /// fehlendem User-Kontext.
     func serverLocale() async -> String? {
         guard let api else { return nil }
-        let cfg = try? await api.send("/config", decode: ConfigDTO.self)
-        return cfg?.userSettings?.locale
+        return try? await serverConfig(api).userSettings?.locale
     }
 
     /// Liest die Buch-Locale (Sprache + Region) aus `GET /booksettings/:id` für
@@ -185,11 +193,12 @@ extension EditorBridge {
         if invoked { spellcheckDeferredDone = true }
     }
 
-    /// Server-Wechsel: einmaligen Nachzieh-Versuch wieder freigeben, damit eine
-    /// ggf. abgewiesene Boot-Config (`enabled:false` am alten Server) am neuen
-    /// Server ungesperrt erneut probiert wird.
+    /// Server-Wechsel: einmaligen Nachzieh-Versuch wieder freigeben und die
+    /// Konfiguration des alten Servers vergessen, damit der neue gefragt wird.
     func resetSpellcheckDeferred() {
         spellcheckDeferredDone = false
+        ltConfig = nil
+        configRequest = nil
     }
 
     // MARK: Synonyme-Proxy
@@ -213,6 +222,7 @@ extension EditorBridge {
     /// aus den gebündelten Katalogen via `t()` (de/en).
     private static func synonymI18n() -> [String: String] {
         [
+            // Nur noch für gecachte Bundles vor Vertrag api 16 (Zwischenmenü).
             "synonym.menu.searchFor": t("synonym.menu.searchFor"),
             "synonym.picker.titleFor": t("synonym.picker.titleFor"),
             "synonym.thesaurus": t("synonym.thesaurus"),
@@ -222,6 +232,9 @@ extension EditorBridge {
             "synonym.noMatches": t("synonym.noMatches"),
             "synonym.noneFound": t("synonym.noneFound"),
             "synonym.error": t("synonym.error"),
+            // Knopf unter der gekürzten Thesaurus-Liste. Ältere Bundles fragen ihn
+            // nicht ab.
+            "synonym.moreGroups": t("synonym.moreGroups"),
             "synonym.close": t("synonym.close"),
         ]
     }
@@ -247,8 +260,9 @@ extension EditorBridge {
         if let bookId { path += "&book_id=\(bookId)" }
         let resp = try await api.send(path, decode: SynonymListResponse.self)
         if resp.disabled == true { return ["disabled": true] }
-        let list = (resp.synonyme ?? []).map { ["wort": $0.wort, "hinweis": $0.hinweis ?? ""] }
-        return ["synonyme": list, "disabled": false]
+        var result: [String: Any] = ["synonyme": (resp.synonyme ?? []).map(\.bridgePayload), "disabled": false]
+        if let lemma = resp.lemma { result["lemma"] = lemma }
+        return result
     }
 
     /// KI-Synonyme über die bestehende Job-Queue: `POST /jobs/synonym` legt den
@@ -256,9 +270,11 @@ extension EditorBridge {
     /// die fertige Liste oder `{ error }` (i18n-Key des Controllers). Im Web pollt
     /// der Controller selbst; hier kapselt es der Swift-Kern (EIN awaitbares
     /// Ergebnis). Deckel ~25 s — KI-Synonyme sind kurz, Cache-Hit kommt sofort.
-    func synonymsAi(wort: String, satz: String, bookId: Int?, pageId: String?) async throws -> [String: Any] {
+    func synonymsAi(wort: String, satz: String, wortOffset: Int?,
+                    bookId: Int?, pageId: String?) async throws -> [String: Any] {
         guard let api, SynonymPrefs.localEnabled else { return ["disabled": true] }
-        let req = SynonymJobRequest(wort: wort, satz: satz, book_id: bookId, page_id: pageId)
+        let req = SynonymJobRequest(wort: wort, satz: satz, wort_offset: wortOffset,
+                                    book_id: bookId, page_id: pageId)
         let created = try await api.send("/jobs/synonym", method: .POST, body: req,
                                          decode: JobCreateResponse.self)
         guard let jobId = created.jobId else { return ["error": created.error ?? "synonym.kiFailed"] }
@@ -271,8 +287,7 @@ extension EditorBridge {
 
         switch outcome {
         case .done(let result):
-            let list = (result?.synonyme ?? []).map { ["wort": $0.wort, "hinweis": $0.hinweis ?? ""] }
-            return ["synonyme": list]
+            return ["synonyme": (result?.synonyme ?? []).map(\.bridgePayload)]
         case .failed(let code):
             return ["error": code ?? "synonym.kiFailed"]
         case .timedOut:
@@ -340,10 +355,21 @@ private struct DictionaryAddRequest: Encodable {
 nonisolated struct SynonymEntry: Decodable, Sendable {
     let wort: String
     let hinweis: String?
+    /// Bedeutungsgruppe (nur OpenThesaurus, ab Vertrag api 9) — der Controller
+    /// trennt die Gruppen im Picker mit einer Linie.
+    let gruppe: Int?
+
+    /// Eintrag, wie ihn der gebündelte Controller über die Bridge erwartet.
+    var bridgePayload: [String: Any] {
+        var dict: [String: Any] = ["wort": wort, "hinweis": hinweis ?? ""]
+        if let gruppe { dict["gruppe"] = gruppe }
+        return dict
+    }
 }
 
 /// Antwort von `GET /openthesaurus/synonyms` (siehe routes/proxies.js).
-/// `disabled` = serverseitig aus (Nicht-Deutsch); `lemma` ungenutzt.
+/// `disabled` = serverseitig aus (Nicht-Deutsch); `lemma` = Treffer nur über die
+/// Grundform, der Controller stellt dann die KI-Vorschläge voran (Vertrag api 23).
 private struct SynonymListResponse: Decodable {
     let synonyme: [SynonymEntry]?
     let disabled: Bool?
@@ -352,9 +378,13 @@ private struct SynonymListResponse: Decodable {
 
 /// Body für `POST /jobs/synonym` (KI-Synonyme über die Job-Queue). `book_id`/
 /// `page_id` treiben serverseitig Zugriffsprüfung, Locale und Cache-Key.
-private struct SynonymJobRequest: Encodable {
+/// `internal`, damit `ContractFixtureTests` die Keys gegen den Vertrag prüft.
+struct SynonymJobRequest: Encodable {
     let wort: String
     let satz: String
+    /// Position von `wort` in `satz` (UTF-16-Einheiten wie im Editor). Ältere
+    /// Server ignorieren das Feld; `nil` = erstes Vorkommen.
+    let wort_offset: Int?
     let book_id: Int?
     let page_id: String?
 }

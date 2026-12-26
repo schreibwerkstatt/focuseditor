@@ -12,14 +12,16 @@ import SwiftUI
 // MARK: - Allgemein (Server + Lieblingsbuch)
 
 struct GeneralSettingsTab: View {
-    @EnvironmentObject private var core: AppCore
-    @EnvironmentObject private var auth: AuthStore
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var loc: LocalizationController
+    @Environment(AppCore.self) private var core
+    @Environment(AuthStore.self) private var auth
+    @Environment(LibraryStore.self) private var library
+    @Environment(LocalizationController.self) private var loc
 
     /// Lokaler Entwurf der Server-Adresse; erst „Übernehmen" schreibt sie.
     @State private var serverDraft: String = ServerConfig.baseURLString
     @State private var showServerSwitchAlert = false
+    /// Der offene Abschnitt liess sich nicht sichern → Wechsel abgebrochen.
+    @State private var showServerSwitchFailed = false
 
     /// Hat sich die eingegebene URL gegenüber der gespeicherten geändert?
     private var serverChanged: Bool {
@@ -32,6 +34,7 @@ struct GeneralSettingsTab: View {
     }
 
     var body: some View {
+        @Bindable var loc = loc
         Form {
             Section(t("settings.language.section")) {
                 Picker(t("settings.language.label"), selection: $loc.language) {
@@ -94,6 +97,11 @@ struct GeneralSettingsTab: View {
         } message: {
             Text(t("settings.general.switchServerAlertMessage"))
         }
+        .alert(t("settings.general.switchServerFailedTitle"), isPresented: $showServerSwitchFailed) {
+            Button(t("general.close"), role: .cancel) {}
+        } message: {
+            Text(t("settings.general.switchServerFailedMessage"))
+        }
     }
 
     /// Bindung auf das aktive Buch des LibraryStore (Optional-Int).
@@ -106,24 +114,25 @@ struct GeneralSettingsTab: View {
 
     private func applyServerChange() {
         guard let url = ServerConfig.normalizedURL(from: serverDraft) else { return }
-        ServerConfig.baseURLString = url.absoluteString
-        serverDraft = url.absoluteString
-        // Token ist serverspezifisch → sauberer Re-Login am neuen Server.
-        auth.signOut()
-        // Lokalen Spiegel, Sync-Zustand und Buchauswahl auf den Namespace des
-        // neuen Servers umschalten — sonst pollt der Sync weiter die Buch-IDs des
-        // alten Servers (→ `NO_BOOK_ACCESS`). URL ist oben bereits gesetzt.
-        Task { await core.switchServer() }
+        Task {
+            if await core.changeServer(to: url) {
+                serverDraft = url.absoluteString
+            } else {
+                showServerSwitchFailed = true
+            }
+        }
     }
 }
 
 // MARK: - Darstellung (Hell/Dunkel/System)
 
 struct AppearanceSettingsTab: View {
-    @EnvironmentObject private var appearance: AppearanceController
-    @EnvironmentObject private var focus: FocusController
+    @Environment(AppearanceController.self) private var appearance
+    @Environment(FocusController.self) private var focus
 
     var body: some View {
+        @Bindable var appearance = appearance
+        @Bindable var focus = focus
         Form {
             Section(t("settings.appearance.section")) {
                 Picker(t("settings.appearance.mode"), selection: $appearance.mode) {

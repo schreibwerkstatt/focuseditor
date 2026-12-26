@@ -24,19 +24,21 @@
 #if SPARKLE
 
 import Foundation
-import Combine
+import Observation
 import Sparkle
 
 /// Besitzt den Sparkle-Updater und macht ihn SwiftUI-tauglich. Wird im App-Scope
-/// als `@StateObject` gehalten; `startingUpdater: true` startet die automatische
+/// als `@State` gehalten; `startingUpdater: true` startet die automatische
 /// Prüfung sofort beim App-Start (gemäß SUEnableAutomaticChecks).
+@Observable
 @MainActor
-final class UpdaterController: ObservableObject {
+final class UpdaterController {
     private let controller: SPUStandardUpdaterController
+    @ObservationIgnored private var observation: NSKeyValueObservation?
 
     /// Treibt den `.disabled`-Zustand des Menü-/Settings-Buttons: Sparkle erlaubt
     /// keinen zweiten Check, solange schon einer läuft.
-    @Published var canCheckForUpdates = false
+    var canCheckForUpdates = false
 
     init() {
         // Kein eigener Delegate nötig — die Standard-UI (Update-Dialog,
@@ -46,8 +48,11 @@ final class UpdaterController: ObservableObject {
             updaterDelegate: nil,
             userDriverDelegate: nil
         )
-        controller.updater.publisher(for: \.canCheckForUpdates)
-            .assign(to: &$canCheckForUpdates)
+        // Sparkle meldet den Wert per KVO; `.initial` liefert den Startwert mit.
+        observation = controller.updater.observe(\.canCheckForUpdates, options: [.initial, .new]) { [weak self] _, change in
+            guard let value = change.newValue else { return }
+            Task { @MainActor [weak self] in self?.canCheckForUpdates = value }
+        }
     }
 
     /// Manuelle Prüfung (Menü „Nach Updates suchen…" / Settings → Konto). Zeigt

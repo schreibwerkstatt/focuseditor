@@ -13,10 +13,11 @@ import SwiftUI
 // MARK: - Typografie (Schriftgrösse, Zeilenhöhe, Spaltenbreite, Familie, Papier)
 
 struct TypographySettingsTab: View {
-    @EnvironmentObject private var typography: TypographyController
+    @Environment(TypographyController.self) private var typography
     @State private var showResetAlert = false
 
     var body: some View {
+        @Bindable var typography = typography
         Form {
             Section(t("settings.typo.fontSection")) {
                 Picker(t("settings.typo.fontFamily"), selection: $typography.fontFamily) {
@@ -143,8 +144,8 @@ struct TypographySettingsTab: View {
 // MARK: - Schreiben (Statistik + Seitenziel)
 
 struct WritingSettingsTab: View {
-    @EnvironmentObject private var stats: WritingStatsStore
-    @EnvironmentObject private var core: AppCore
+    @Environment(WritingStatsStore.self) private var stats
+    @Environment(AppCore.self) private var core
     /// Auto-Save-Debounce in ms (an mountStandaloneFocus durchgereicht).
     @AppStorage(EditorBehaviorPrefs.autosaveKey) private var autosaveMs = 1500.0
     /// Synonym-Hilfe (Cmd+Shift+S) gerätelokal an/aus.
@@ -153,6 +154,7 @@ struct WritingSettingsTab: View {
     @AppStorage(PagePickerMetric.defaultsKey) private var pickerMetric = PagePickerMetric.chars
 
     var body: some View {
+        @Bindable var stats = stats
         Form {
             Section(t("settings.writing.statsSection")) {
                 Toggle(t("settings.writing.showStats"), isOn: $stats.showStats)

@@ -15,11 +15,11 @@ import SwiftUI
 import AppKit
 
 struct DiagnosticsSection: View {
-    @EnvironmentObject private var auth: AuthStore
-    @EnvironmentObject private var sync: SyncEngine
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var editorBundle: EditorBundleStore
-    @EnvironmentObject private var loc: LocalizationController
+    @Environment(AuthStore.self) private var auth
+    @Environment(SyncEngine.self) private var sync
+    @Environment(LibraryStore.self) private var library
+    @Environment(EditorBundleStore.self) private var editorBundle
+    @Environment(LocalizationController.self) private var loc
 
     /// Kurze Bestätigung am Knopf, damit der Klick nicht ins Leere geht.
     @State private var copiedAt: Date?

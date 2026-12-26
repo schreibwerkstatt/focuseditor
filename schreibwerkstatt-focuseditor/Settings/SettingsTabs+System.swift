@@ -12,9 +12,10 @@ import SwiftUI
 // MARK: - Sync (Poll-Kadenz, Pause, Status)
 
 struct SyncSettingsTab: View {
-    @EnvironmentObject private var sync: SyncEngine
+    @Environment(SyncEngine.self) private var sync
 
     var body: some View {
+        @Bindable var sync = sync
         Form {
             Section(t("settings.sync.updateSection")) {
                 Picker(t("settings.sync.pollCadence"), selection: $sync.pollMode) {
@@ -116,14 +117,14 @@ struct SpellcheckSettingsTab: View {
 // MARK: - Konto (Abmelden + Editor-Bundle-Wartung)
 
 struct AccountSettingsTab: View {
-    @EnvironmentObject private var auth: AuthStore
-    @EnvironmentObject private var editorBundle: EditorBundleStore
-    @EnvironmentObject private var core: AppCore
+    @Environment(AuthStore.self) private var auth
+    @Environment(EditorBundleStore.self) private var editorBundle
+    @Environment(AppCore.self) private var core
     /// Outbox-Stand für die Rückfrage zum Spiegel-Reset.
-    @EnvironmentObject private var sync: SyncEngine
+    @Environment(SyncEngine.self) private var sync
     // Nur im DMG-Target — im App-Store-Build gibt es keinen Sparkle-Updater.
     #if SPARKLE
-    @EnvironmentObject private var updater: UpdaterController
+    @Environment(UpdaterController.self) private var updater
     #endif
     @Environment(\.openURL) private var openURL
     @State private var showLogoutAlert = false
@@ -251,7 +252,9 @@ struct AccountSettingsTab: View {
         .formStyle(.grouped)
         .alert(t("settings.account.signOutAlertTitle"), isPresented: $showLogoutAlert) {
             Button(t("general.cancel"), role: .cancel) {}
-            Button(t("general.signOut"), role: .destructive) { auth.signOut() }
+            Button(t("general.signOut"), role: .destructive) {
+                Task { await SignOutConfirmation.perform(auth) }
+            }
         } message: {
             Text(t("settings.account.signOutAlertMessage"))
         }

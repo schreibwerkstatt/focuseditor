@@ -9,10 +9,7 @@ import SwiftUI
 import AppKit
 
 struct ContentView: View {
-    @EnvironmentObject private var auth: AuthStore
-    /// Beobachtet die App-Sprache: ein Sprachwechsel rendert den ganzen Baum neu
-    /// (frische `t()`-Werte), ohne den Editor-WebView neu zu laden.
-    @EnvironmentObject private var loc: LocalizationController
+    @Environment(AuthStore.self) private var auth
 
     var body: some View {
         Group {
@@ -54,25 +51,27 @@ private struct LoadingView: View {
 /// wird hier instanziiert und in die Bridge gereicht — eine Instanz pro Fenster.
 /// Abmelden liegt in der Toolbar, damit das Schreiben ablenkungsfrei bleibt.
 private struct EditorHostView: View {
-    @EnvironmentObject private var auth: AuthStore
-    @EnvironmentObject private var core: AppCore
-    @EnvironmentObject private var sync: SyncEngine
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var windowChrome: WindowChromeController
-    @EnvironmentObject private var editorBundle: EditorBundleStore
+    @Environment(AuthStore.self) private var auth
+    @Environment(AppCore.self) private var core
+    @Environment(SyncEngine.self) private var sync
+    /// Aus „Frühere Fassungen" gewählter Konflikt, bis jenes Sheet zu ist.
+    @State private var conflictAfterRevisions: SyncConflict?
+    @Environment(LibraryStore.self) private var library
+    @Environment(WindowChromeController.self) private var windowChrome
+    @Environment(EditorBundleStore.self) private var editorBundle
     /// Geteilter UI-Zustand mit der (im Titelleisten-Accessory gehosteten)
     /// Toolbar: Seiten-Picker-Sichtbarkeit + zu prüfender Konflikt.
-    @EnvironmentObject private var toolbarUI: ToolbarUIState
+    @Environment(ToolbarUIState.self) private var toolbarUI
     /// Serverseitiges Seiten-Lektorat — treibt das Ergebnis-Banner (der Start
     /// liegt in der Toolbar).
-    @EnvironmentObject private var lektorat: LektoratJobStore
+    @Environment(LektoratJobStore.self) private var lektorat
     /// Buch-Export (Ablage ▸ „Buch exportieren …") — treibt das Ergebnis-Banner.
-    @EnvironmentObject private var bookExport: BookExportController
+    @Environment(BookExportController.self) private var bookExport
     /// Seiten anlegen/umbenennen/löschen — treibt die drei kleinen Dialoge.
-    @EnvironmentObject private var pageAdmin: PageAdminController
+    @Environment(PageAdminController.self) private var pageAdmin
     /// Frühere Fassungen der offenen Seite — nur zum Zurücksetzen beim Schliessen
     /// des Sheets (Laden/Netz macht der Store selbst).
-    @EnvironmentObject private var revisions: PageRevisionStore
+    @Environment(PageRevisionStore.self) private var revisions
 
     /// Die Banner über der Schreibfläche, von oben nach unten. Sie werden in
     /// EINEM VStack gestapelt — dadurch gibt es weder eine Offset-Rechnung noch
@@ -81,16 +80,19 @@ private struct EditorHostView: View {
     /// hätte die 64 gesprengt und die Banner zum Überlappen gebracht).
     ///
     /// Rangfolge: der Save-Fehler wiegt am schwersten (Text NICHT gesichert),
-    /// dann das Lektorats-Ergebnis, dann der Widerrufen-Hinweis, dann die
+    /// dann verlassener Text, der nur noch im Speicher liegt, der Ersatzspeicher, der nicht verfügbare Abschnitt, dann das Lektorats-Ergebnis, dann der Widerrufen-Hinweis, dann die
     /// Export-Meldung (rein informativ), zuletzt „App-Update nötig" (der Editor
     /// läuft mit dem gecachten Bundle weiter).
     private enum Banner {
-        case saveError, pageDelete, lektorat, history, export, appUpdate
+        case saveError, textUnsaved, storeFallback, pageUnavailable, pageDelete, lektorat, history, export, appUpdate
     }
 
     private func isVisible(_ banner: Banner) -> Bool {
         switch banner {
         case .saveError: return library.saveError != nil
+        case .textUnsaved: return core.bridge.rescue.unsafeNotice != nil
+        case .storeFallback: return core.showsStoreFallbackNotice
+        case .pageUnavailable: return library.unavailablePageName != nil
         case .pageDelete: return pageAdmin.deleteError != nil
         case .lektorat:
             switch lektorat.phase {
@@ -116,6 +118,26 @@ private struct EditorHostView: View {
         VStack(spacing: 8) {
             if let saveError = library.saveError {
                 SaveErrorBanner(message: saveError) { library.dismissSaveError() }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if let text = core.bridge.rescue.unsafeNotice {
+                UnsavedTextBanner(text: text) { core.bridge.rescue.dismissNotice() }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if isVisible(.storeFallback) {
+                NoticeBanner(tone: .critical,
+                             icon: "externaldrive.badge.exclamationmark",
+                             title: t("store.fallback.title"),
+                             message: t("store.fallback.message"),
+                             dismiss: { core.showsStoreFallbackNotice = false })
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if let name = library.unavailablePageName {
+                NoticeBanner(tone: .info,
+                             icon: "wifi.slash",
+                             title: t("page.unavailable.title", ["name": name]),
+                             message: t("page.unavailable.message"),
+                             dismiss: { library.dismissUnavailableNotice() })
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
             // Löschen startet aus einem Alert, der sofort schliesst — ohne
@@ -191,6 +213,7 @@ private struct EditorHostView: View {
     /// es auf Login-/Ladebildschirmen nicht als leerer Streifen stehen bleibt.
     @ViewBuilder
     private var editorReady: some View {
+        @Bindable var toolbarUI = toolbarUI
         ZStack(alignment: .top) {
             // App-weiter, geteilter Store — dieselbe Instanz, die die SyncEngine bedient.
             FocusWebView(bridge: core.bridge, webRoot: editorBundle.webRoot)
@@ -231,6 +254,9 @@ private struct EditorHostView: View {
             }
         }
         .animation(.easeOut(duration: 0.18), value: library.saveError)
+        .animation(.easeOut(duration: 0.18), value: isVisible(.textUnsaved))
+        .animation(.easeOut(duration: 0.18), value: core.showsStoreFallbackNotice)
+        .animation(.easeOut(duration: 0.18), value: library.unavailablePageName)
         .animation(.easeOut(duration: 0.18), value: pageAdmin.deleteError)
         .animation(.easeOut(duration: 0.18), value: library.booksLoaded)
         .animation(.easeOut(duration: 0.18), value: isLektoratBannerVisible)
@@ -255,8 +281,18 @@ private struct EditorHostView: View {
         }
         // Frühere Fassungen der offenen Seite (⌘⇧R). Beim Öffnen laden, beim
         // Schliessen zurücksetzen — die Liste soll nie veraltet wieder aufgehen.
-        .sheet(isPresented: $toolbarUI.revisionsOpen) {
-            RevisionsView(onRestored: reloadAfterRestore) {
+        // Das Konflikt-Sheet erst nach dem Schliessen: zwei Sheets zugleich
+        // zeigt SwiftUI an derselben View nicht.
+        .sheet(isPresented: $toolbarUI.revisionsOpen, onDismiss: {
+            toolbarUI.inspectingConflict = conflictAfterRevisions
+            conflictAfterRevisions = nil
+        }) {
+            RevisionsView(onRestored: reloadAfterRestore, onInspectConflict: openPageConflict.map { conflict in
+                {
+                    conflictAfterRevisions = conflict
+                    toolbarUI.revisionsOpen = false
+                }
+            }) {
                 toolbarUI.revisionsOpen = false
             }
             .onDisappear { revisions.reset() }
@@ -285,6 +321,12 @@ private struct EditorHostView: View {
         }
     }
 
+    /// Offener Sync-Konflikt der gerade geöffneten Seite.
+    private var openPageConflict: SyncConflict? {
+        guard let pageId = library.openPageId else { return nil }
+        return sync.conflicts.first { $0.pageId == String(pageId) }
+    }
+
     /// Nach einer wiederhergestellten Revision: den frischen Server-Stand
     /// VERBINDLICH übernehmen (der Restore schrieb serverseitig eine neue
     /// Fassung). Ein gewöhnlicher Pull übersprünge eine dirty Seite oder eine
@@ -302,7 +344,7 @@ private struct EditorHostView: View {
 /// Schreiben: die zuletzt bearbeitete Seite fortsetzen (primär, wenn bekannt)
 /// oder den Seiten-Picker öffnen (⌘O greift parallel über die Toolbar).
 private struct EmptyEditorView: View {
-    @EnvironmentObject private var library: LibraryStore
+    @Environment(LibraryStore.self) private var library
     let openPicker: () -> Void
 
     var body: some View {
@@ -407,6 +449,32 @@ private struct SaveErrorBanner: View {
             message: message,
             dismissLabel: t("save.dismiss"),
             dismiss: dismiss)
+    }
+}
+
+/// Text eines verlassenen Abschnitts, der sich weder in der Datenbank noch in der
+/// Notablage sichern liess. Der Editor hat ihn nicht mehr, darum zum Kopieren.
+private struct UnsavedTextBanner: View {
+    let text: RescuedText
+    let dismiss: () -> Void
+
+    var body: some View {
+        NoticeBanner(
+            tone: .critical,
+            icon: "exclamationmark.triangle.fill",
+            title: t("rescue.failed.title", ["name": text.name ?? t("picker.untitled")]),
+            message: t("rescue.failed.message"),
+            dismissLabel: t("save.dismiss"),
+            dismiss: dismiss) {
+                Button(t("rescue.failed.copy")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(HTMLText.lines(from: text.html).joined(separator: "\n\n"),
+                                                   forType: .string)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(.white)
+            }
     }
 }
 
@@ -532,6 +600,5 @@ private struct BundleUnavailableView: View {
 
 #Preview {
     ContentView()
-        .environmentObject(AuthStore())
-        .environmentObject(LocalizationController())
+        .environment(AuthStore())
 }

@@ -22,11 +22,12 @@
 //
 
 import Foundation
-import Combine
+import Observation
 import os
 
+@Observable
 @MainActor
-final class AccountDeletionController: ObservableObject {
+final class AccountDeletionController {
 
     enum Phase: Equatable {
         case idle
@@ -44,10 +45,10 @@ final class AccountDeletionController: ObservableObject {
     /// Katalog (`settings.account.deleteConfirmWord`).
     static let confirmToken = "DELETE"
 
-    @Published private(set) var phase: Phase = .idle
+    private(set) var phase: Phase = .idle
 
     /// Aufräumen nach bestätigter Löschung (Keychain + lokale Spiegel).
-    var onDeleted: (() async -> Void)?
+    @ObservationIgnored var onDeleted: (() async -> Void)?
 
     private let api: APIClient
     private let logger = AppLog.account

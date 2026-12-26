@@ -22,22 +22,33 @@
 //
 
 import Foundation
-import Combine
+import Observation
 
 // MARK: - Lookup-Store (thread-sicher, isolations-frei)
 
 /// Hält die geladenen Kataloge und löst Keys auf. Bewusst `nonisolated` und
 /// lock-geschützt, damit der Lookup von überall (auch von Hintergrund-Threads
 /// und nicht-isolierten Protokoll-Anforderungen) sicher ist.
-nonisolated final class L10nStore: @unchecked Sendable {
+///
+/// `Observable` von Hand (das Makro kann kein Lock): jedes `t()` im Body einer
+/// View meldet einen Lesezugriff auf die Sprache an, ein Sprachwechsel rendert
+/// also genau die Views neu, die Texte zeigen. Niemand muss dafür mehr den
+/// `LocalizationController` als blosse Abhängigkeit mitführen.
+nonisolated final class L10nStore: Observable, @unchecked Sendable {
     static let shared = L10nStore()
+
+    private let registrar = ObservationRegistrar()
 
     private let lock = NSLock()
     /// locale → (key → value)
     private var bundled: [String: [String: String]] = [:]
-    private var locale: String = "de"
+    private var locale: String
 
     private init() {
+        // Schon hier die gewählte Sprache, nicht erst über den Controller: der
+        // Editor-Cache schreibt seine `index.html` (samt Texten) beim Start,
+        // bevor der `LocalizationController` existiert.
+        locale = AppLanguage.stored.localeCode
         loadBundled()
         Self.removeLegacyOTACache()
     }
@@ -80,11 +91,19 @@ nonisolated final class L10nStore: @unchecked Sendable {
     // MARK: Setzen
 
     func setLocale(_ code: String) {
-        lock.lock(); locale = code; lock.unlock()
+        guard code != currentLocale() else { return }
+        registrar.withMutation(of: self, keyPath: \.localeCode) {
+            lock.lock(); locale = code; lock.unlock()
+        }
     }
 
     /// Aktive Locale ("de"/"en") — z. B. für `RelativeDateTimeFormatter`.
     var localeCode: String {
+        registrar.access(self, keyPath: \.localeCode)
+        return currentLocale()
+    }
+
+    private func currentLocale() -> String {
         lock.lock(); defer { lock.unlock() }
         return locale
     }
@@ -92,6 +111,8 @@ nonisolated final class L10nStore: @unchecked Sendable {
     // MARK: Auflösen
 
     func resolve(_ key: String) -> String {
+        // Vor dem Lock: die Beobachtung nimmt ihr eigenes.
+        registrar.access(self, keyPath: \.localeCode)
         lock.lock(); defer { lock.unlock() }
         return bundled[locale]?[key]
             ?? bundled["de"]?[key]
@@ -130,12 +151,31 @@ nonisolated func tn(_ count: Int, _ baseKey: String, _ params: [String: String] 
 /// Der zugehörige `LocalizationController` (SwiftUI-Re-Render + Server-Seeding
 /// via EditorBridge) liegt bewusst in `LocalizationController.swift` — so bleibt
 /// dieser Übersetzungs-Kern dependency-frei und im Offline-Test-Target nutzbar.
-enum AppLanguage: String, CaseIterable, Identifiable {
+nonisolated enum AppLanguage: String, CaseIterable, Identifiable {
     case system
     case de
     case en
 
+    static let storageKey = "app.language"
+
+    /// Gespeicherte Wahl; ohne (gültige) Wahl folgt die App dem System.
+    static var stored: AppLanguage {
+        UserDefaults.standard.string(forKey: storageKey).flatMap(AppLanguage.init) ?? .system
+    }
+
     var id: String { rawValue }
+
+    /// Konkrete Locale. `system` liest die bevorzugte Systemsprache; alles ausser
+    /// Deutsch fällt auf Englisch (die App liefert genau de/en).
+    var localeCode: String {
+        switch self {
+        case .de: return "de"
+        case .en: return "en"
+        case .system:
+            let pref = Locale.preferredLanguages.first ?? "de"
+            return pref.lowercased().hasPrefix("de") ? "de" : "en"
+        }
+    }
 
     var label: String {
         switch self {

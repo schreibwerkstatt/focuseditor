@@ -21,7 +21,7 @@
 //
 
 import SwiftUI
-import Combine
+import Observation
 
 /// Die vier Fokus-Stufen des Editors. RawValue = exakt der String, den die
 /// Focus-Engine als CSS-Klasse `focus-mode--<raw>` erwartet (Mutter-App-Vertrag).
@@ -51,16 +51,17 @@ enum FocusGranularity: String, CaseIterable, Identifiable {
 /// Hält die gewählte Fokus-Granularität, persistiert sie und reicht sie an die
 /// Editor-Bridge weiter. `bind(_:)` koppelt die Bridge nach (wie `attach` bei
 /// der WebView) — bis dahin trägt die Bridge den persistierten Default selbst.
+@Observable
 @MainActor
-final class FocusController: ObservableObject {
-    private weak var bridge: EditorBridge?
+final class FocusController {
+    @ObservationIgnored private weak var bridge: EditorBridge?
 
     /// „Lokale Wahl gewinnt, sonst folgt der Server" — inklusive der Regel, dass
     /// ein eingespielter Server-Wert NICHT als lokale Wahl zählen darf
     /// ([ServerSeededChoice](../Theme/ServerSeededChoice.swift)).
     private let choice = ServerSeededChoice(storageKey: FocusGranularity.storageKey)
 
-    @Published var granularity: FocusGranularity {
+    var granularity: FocusGranularity {
         didSet {
             choice.persist(granularity.rawValue)
             apply()

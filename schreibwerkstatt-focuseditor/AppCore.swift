@@ -8,11 +8,12 @@
 //
 
 import Foundation
-import Combine
+import Observation
 import os
 
+@Observable
 @MainActor
-final class AppCore: ObservableObject {
+final class AppCore {
     let auth: AuthStore
     /// App-weiter Inhalts-Spiegel — GRDB/SQLite, mit In-Memory-Fallback falls
     /// die DB nicht geöffnet werden kann (App startet trotzdem).
@@ -37,8 +38,7 @@ final class AppCore: ObservableObject {
     /// Konto-Löschung aus der App (`DELETE /me/account`, Guideline 5.1.1(v)) —
     /// räumt nach bestätigter Server-Löschung auch lokal auf.
     let accountDeletion: AccountDeletionController
-    /// Buch-Export als Markdown (Ablage ▸ „Buch exportieren …") aus dem lokalen
-    /// Spiegel — funktioniert offline.
+    /// Buch-Export als Markdown (Ablage ▸ „Buch exportieren …"), Server-Export.
     let bookExport: BookExportController
     /// Seiten anlegen/umbenennen/löschen (`POST`/`PUT`/`DELETE /content/pages`).
     /// Online-Pfad: eine Seite entsteht am Server, damit sie eine echte ID hat.
@@ -52,30 +52,37 @@ final class AppCore: ObservableObject {
     /// `internal` statt `private`, weil der Namespace-Wechsel in
     /// AppCore+ServerSwitch.swift liegt (Swift kennt kein `private` über
     /// Dateigrenzen hinweg — auch nicht für Extensions desselben Typs).
-    var boundSlug: String
+    @ObservationIgnored var boundSlug: String
+    /// Die Datenbank liess sich nicht öffnen, die App schreibt in den
+    /// Ersatzspeicher (`InMemoryLocalStore`) → Warn-Banner bis zum Wegklicken.
+    var showsStoreFallbackNotice: Bool
     /// Reentrancy-Schutz: der Sign-in-Status-Publisher kann mehrfach feuern
     /// (Start-mit-Token UND Login) → einen laufenden Wechsel nicht doppelt fahren.
-    var switchInFlight = false
+    @ObservationIgnored var switchInFlight = false
 
     init() {
         self.boundSlug = ServerNamespace.currentSlug
+        APIClient.removeLegacyResponseCache()
         let auth = AuthStore()
         let store: any LocalStore
         do {
             store = try GRDBLocalStore()
         } catch {
-            // DB-Öffnen fehlgeschlagen → In-Memory-Fallback. Lokale, noch nicht
-            // gepushte Inhalte sind dann flüchtig; der Sync re-hydratisiert aus
-            // dem Server. Kein Crash beim Start.
+            // DB-Öffnen fehlgeschlagen → Ersatzspeicher (JSON-Datei) mit eigenem
+            // Sync-Zustand. Kein Crash beim Start; der Nutzer wird gewarnt, und
+            // ungepushter Text daraus wandert beim nächsten normalen Start in die
+            // Datenbank (`importFallbackIfNeeded`).
             AppLog.store
                 .error("GRDB-Store nicht öffenbar, In-Memory-Fallback: \(error.localizedDescription, privacy: .public)")
             store = InMemoryLocalStore()
         }
-        let bridge = EditorBridge(store: store, api: auth.api)
-        // Abmelden/401 baut die Schreibfläche ab → vorher den Draft sichern
-        // (knappe Frist wie beim Beenden: lokaler Write, kein Netz).
-        auth.flushBeforeSignOut = { [weak bridge] in
-            await bridge?.flushDraftSave(timeout: EditorBridge.quitFlushTimeout)
+        let isFallback = store is InMemoryLocalStore
+        self.showsStoreFallbackNotice = isFallback
+        let bridge = EditorBridge(store: store, api: auth.api, rescueDirectory: AppSupport.rescueDir())
+        // Abmelden/401 baut die Schreibfläche ab → vorher den Abschnitt sichern
+        // und schliessen; scheitert das, bleibt die Schreibfläche stehen.
+        auth.closeBeforeSignOut = { [weak bridge] in
+            await bridge?.closePage() ?? true
         }
         let content = ContentAPI(api: auth.api)
         self.auth = auth
@@ -100,6 +107,8 @@ final class AppCore: ObservableObject {
         let sync = SyncEngine(api: auth.api,
                               content: content,
                               store: store,
+                              stateFilename: isFallback ? SyncStateStore.fallbackFilename
+                                                        : SyncStateStore.defaultFilename,
                               shouldSync: { auth.state == .signedIn })
         sync.editor = bridge   // SyncEngine ↔ Editor-Kopplung (schwach gehalten)
         // Ergebnis eines lokalen Saves → Warn-Banner (Fehler) bzw. dessen Auflösung
@@ -109,6 +118,7 @@ final class AppCore: ObservableObject {
         // Ein Save mit echter Änderung stösst den entprellten Push an — sonst
         // läge der Edit bis zum nächsten Poll-Tick in der Outbox.
         bridge.onLocalChange = { [weak sync] in sync?.noteLocalSave() }
+        bridge.rescue.onRestored = { [weak sync] in sync?.noteLocalSave() }
         self.sync = sync
         // Offline-Boot-Lücke: startete die App ohne erreichbaren Server, lief
         // `spellcheckConfig` beim Boot leer zurück → der Spellcheck-Controller
@@ -117,7 +127,10 @@ final class AppCore: ObservableObject {
         // nachzuholen (`bridge.pushDeferredSpellcheckInit`).
         sync.onServerReached = { [weak bridge] in
             guard let bridge else { return }
-            Task { await bridge.pushDeferredSpellcheckInit() }
+            Task {
+                await bridge.pushDeferredSpellcheckInit()
+                await bridge.rescue.restoreAll()
+            }
         }
         // Beim Öffnen einer Seite gezielt deren frischen Server-Stand ziehen
         // („sicherheitshalber"), statt aufs Poll-Intervall zu warten. Best-effort
@@ -125,53 +138,44 @@ final class AppCore: ObservableObject {
         bridge.onPageOpened = { [weak sync] pid in
             Task { await sync?.pullPage(pageId: pid) }
         }
-        // Sync-Basis setzen, wenn `fetchAndMirror` eine Seite vom Server holt.
-        // Verhindert den Deadlock: Seite im Store (via fetchAndMirror) + Outbox-
-        // Eintrag → Pull überspringt → Basis würde nie gesetzt → Push überspringt
-        // ewig. Nur wirksam, wenn noch keine Basis existiert (idempotent).
-        // Das serverHtml wird direkt übergeben (nicht aus dem Store gelesen),
-        // weil bei `applied == false` der Store das lokale HTML hält.
-        bridge.onSetSyncBase = { [weak sync] pageId, serverUpdatedAt, serverHtml in
-            await sync?.setSyncBase(pageId: pageId, serverUpdatedAt: serverUpdatedAt, html: serverHtml)
-        }
-        // Lektorats-Job: der Server prüft den SERVER-Stand der Seite → vor dem
-        // Anlegen den offenen Draft sichern (Bridge) und pushen (Sync), sonst
-        // lektoriert er einen veralteten Text. Genau die ⌘S-Semantik, nur
-        // awaitbar — darum hier verdrahtet statt `syncManually()`.
-        self.lektorat = LektoratJobStore(api: auth.api) { [weak bridge, weak sync] in
+        // Lektorat und Export arbeiten auf dem SERVER-Stand → vorher den offenen
+        // Draft sichern (Bridge) und pushen (Sync). Die ⌘S-Semantik, nur awaitbar.
+        let saveAndPush: () async -> Void = { [weak bridge, weak sync] in
             await bridge?.flushDraftSave()
             await sync?.syncNow(manual: true)
         }
-        // Buch-Export: der Server exportiert seinen Stand → derselbe Vorlauf.
-        self.bookExport = BookExportController(api: auth.api, store: store, library: library) { [weak bridge, weak sync] in
-            await bridge?.flushDraftSave()
-            await sync?.syncNow(manual: true)
-        }
-        self.pageAdmin = PageAdminController(api: auth.api, store: store, library: library) { [weak sync] pageId, iso, html in
-            await sync?.adoptServerBase(pageId: pageId, serverUpdatedAt: iso, serverHtml: html)
+        self.lektorat = LektoratJobStore(api: auth.api, prepare: saveAndPush)
+        self.bookExport = BookExportController(api: auth.api, store: store, library: library,
+                                               prepare: saveAndPush)
+        self.pageAdmin = PageAdminController(api: auth.api, store: store, library: library) { [weak sync] pageId in
+            sync?.forgetPage(pageId)
         }
         // Frühere Fassung: derselbe Vorlauf (Draft sichern + pushen), damit der
         // ersetzte Stand als Revision erhalten bleibt und nichts Ungepushtes die
         // Wiederherstellung danach wieder überschreibt.
-        self.revisions = PageRevisionStore(api: auth.api) { [weak bridge, weak sync] in
-            await bridge?.flushDraftSave()
-            await sync?.syncNow(manual: true)
-        }
+        self.revisions = PageRevisionStore(api: auth.api, prepare: { [weak bridge, weak sync] pageId in
+            await sync?.prepareRestore(pageId: String(pageId)) { await bridge?.flushDraftSave() }
+        }, hasOpenConflict: { [weak sync] pageId in
+            sync?.conflicts.contains { $0.pageId == String(pageId) } ?? false
+        })
         self.accountDeletion = AccountDeletionController(api: auth.api)
         // Erst NACH bestätigter Server-Löschung lokal aufräumen: Spiegel/Sync-
         // Zustand dieses Servers verwerfen, dann abmelden (→ Login-Screen).
-        // Reihenfolge zählt — `signOut()` zuerst würde die UI umschalten, während
+        // Reihenfolge zählt — `endSession()` zuerst würde die UI umschalten, während
         // der Store noch auf die gelöschten Dateien zeigt.
         self.accountDeletion.onDeleted = { [weak self] in
             guard let self else { return }
             await self.purgeLocalDataForCurrentServer()
-            self.auth.signOut()
+            self.auth.endSession()
         }
     }
 
     /// Beim App-Start: Token prüfen, dann Sync hochfahren.
     func bootstrap() async {
-        await auth.bootstrap()
+        // Vor der Anmeldung: der Editor soll den geretteten Text schon vorfinden.
+        if await importFallbackIfNeeded() { sync.resetForFullPull() }
+        await bridge.rescue.restoreAll()
+        auth.bootstrap()
         sync.start()
     }
 }

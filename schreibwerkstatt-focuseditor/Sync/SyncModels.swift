@@ -42,12 +42,24 @@ struct SyncCursorDTO: Codable, Equatable, Sendable {
     let since_id: Int
 }
 
+/// Eine seit dem Cursor serverseitig gelöschte Seite (`deleted[]`).
+struct DeletedPageDTO: Decodable {
+    let page_id: Int
+    let page_name: String?
+    let deleted_at: String?
+}
+
 /// Antwort von `GET /content/books/:id/sync`.
 struct BookSyncResponse: Decodable {
     let now: String
     let pages: [SyncPageDTO]
     let has_more: Bool
     let cursor: SyncCursorDTO
+    /// Löschungen seit `since` (beim Voll-Pull leer). Fehlt bei älteren Servern —
+    /// dann bleibt der Tree-Abgleich der einzige Weg.
+    var deleted: [DeletedPageDTO]?
+    /// `true` = die Liste ist gedeckelt, den Rest klärt der Tree-Abgleich.
+    var deleted_has_more: Bool?
 }
 
 // MARK: - Push
@@ -79,6 +91,20 @@ struct PushRequest: Encodable {
     var base_html: String?
 }
 
+/// Body für `POST /content/pages`. `html` nur, wenn der Abschnitt gleich mit Text
+/// entsteht (`SyncEngine.recreateGonePage`).
+struct CreatePageRequest: Encodable {
+    let book_id: Int
+    let chapter_id: Int?
+    let name: String
+    var html: String?
+}
+
+/// Body eines Umbenennens (`PUT /content/pages/:id`).
+struct RenamePageRequest: Encodable {
+    let name: String
+}
+
 /// 200-Antwort von `PUT /content/pages/:id`. Seiten-ID heißt hier `id`.
 struct PushResponse: Decodable {
     let id: Int
@@ -103,6 +129,16 @@ struct PushResponse: Decodable {
     var merged: Bool?
 }
 
+extension PushResponse {
+    /// Als Server-Stand für den Spiegel. `nil` ohne Text oder mit unlesbarem
+    /// Stempel — daraus entstünde eine Seite ohne gültige Push-Basis.
+    var serverPage: ServerPage? {
+        guard let html, let stamp = ISOTime.stamp(updated_at) else { return nil }
+        return ServerPage(id: String(id), html: html, pageName: name,
+                          bookId: book_id, chapterId: chapter_id, stamp: stamp)
+    }
+}
+
 /// 409-Body `PAGE_CONFLICT`.
 struct ConflictBody: Decodable {
     let error_code: String?
@@ -119,6 +155,16 @@ struct LockBody: Decodable {
     let error_code: String?
     let locked_by_email: String?
     let expires_at: String?
+}
+
+// MARK: - Block-IDs
+
+enum BlockIDs {
+    /// Trägt dieses HTML eine `data-bid` mehrfach?
+    static func hasDuplicates(_ html: String) -> Bool {
+        var seen = Set<Substring>()
+        return html.matches(of: /\sdata-bid="([^"]+)"/).contains { !seen.insert($0.output.1).inserted }
+    }
 }
 
 // MARK: - ISO-Zeit
@@ -140,6 +186,16 @@ enum ISOTime {
 
     static func date(_ s: String) -> Date? {
         withFraction.date(from: s) ?? plain.date(from: s)
+    }
+
+    static func stamp(_ iso: String) -> ServerStamp? {
+        millis(iso).map { ServerStamp(iso: iso, millis: $0) }
+    }
+
+    /// Für bereits geschriebene Stände: ein unlesbarer Stempel darf die Quittung
+    /// nicht verhindern — die ISO zählt, `fallback` ist nur die lokale Anzeige.
+    static func stamp(_ iso: String, fallback: Double) -> ServerStamp {
+        ServerStamp(iso: iso, millis: millis(iso) ?? fallback)
     }
 
     /// ISO → Epoch-ms (Double), oder nil bei Parse-Fehler.

@@ -22,18 +22,18 @@
 //  Umbenennen ist ein `PUT` mit `{ name }` OHNE `expected_updated_at`: der
 //  Server behandelt reine Renames getrennt vom Body (der letzte Text-Autor
 //  bleibt stehen), und ein Concurrency-Guard auf einen Namen wäre eine
-//  Konfliktquelle ohne Nutzen. Die Antwort trägt das neue `updated_at` — es
-//  wird als Push-Basis übernommen (`onServerBase` → `SyncEngine.adoptServerBase`,
-//  dort die ISO-Basis, die der Push als `expected_updated_at` schickt), sonst
-//  liefe der nächste Body-Push in einen 409.
+//  Konfliktquelle ohne Nutzen. Die Antwort trägt das neue `updated_at`;
+//  `LocalStore.renamePage` übernimmt Namen und Basis in einer Transaktion, sonst
+//  liefe der nächste Body-Push in einen 409. Der lokale Text bleibt unberührt.
 //
 
 import Foundation
-import Combine
+import Observation
 import os
 
+@Observable
 @MainActor
-final class PageAdminController: ObservableObject {
+final class PageAdminController {
 
     enum Phase: Equatable {
         case idle
@@ -41,27 +41,25 @@ final class PageAdminController: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var phase: Phase = .idle
+    private(set) var phase: Phase = .idle
     /// Fehler beim Löschen. Getrennt von `phase`, weil das Löschen aus einem
     /// Alert startet, der sofort schliesst — die Meldung gehört in den
     /// Bannerstapel über der Schreibfläche, nicht in den nächsten Dialog.
-    @Published private(set) var deleteError: String?
+    private(set) var deleteError: String?
 
-    private let api: APIClient
     private let store: any LocalStore
     private let library: LibraryStore
-    /// Übernimmt eine vom Server gemeldete Basis (`pageId`, exakte ISO,
-    /// Server-HTML falls geliefert) in den Sync-Zustand. Die Epoch-Basis im Store
-    /// allein genügt nicht: der Push schickt die ISO aus dem Sync-Zustand.
-    private let onServerBase: (String, String, String?) async -> Void
+    private let pagesAPI: PagesAPI
+    /// Seite ist lokal gelöscht → der Sync vergisst Konflikt und Sperren dazu.
+    private let onDeleted: (String) -> Void
     private let log = AppLog.pageAdmin
 
     init(api: APIClient, store: any LocalStore, library: LibraryStore,
-         onServerBase: @escaping (String, String, String?) async -> Void) {
-        self.api = api
+         onDeleted: @escaping (String) -> Void) {
+        self.pagesAPI = PagesAPI(api: api)
         self.store = store
         self.library = library
-        self.onServerBase = onServerBase
+        self.onDeleted = onDeleted
     }
 
     /// Alte Fehlermeldung verwerfen (beim Öffnen eines Dialogs) — nie während
@@ -88,23 +86,17 @@ final class PageAdminController: ObservableObject {
         guard !trimmed.isEmpty else { return }
         phase = .working
         do {
-            let created = try await api.send("/content/pages",
-                                             method: .POST,
-                                             body: CreatePageBody(book_id: bookId,
-                                                                  chapter_id: chapterId,
-                                                                  name: trimmed),
-                                             decode: PushResponse.self)
+            let created = try await pagesAPI.create(CreatePageRequest(book_id: bookId,
+                                                                      chapter_id: chapterId,
+                                                                      name: trimmed))
             // Sofort in den Spiegel — mit Server-Basis, damit der erste Save der
             // neuen Seite regulär pusht statt in „ohne Basis, nicht pushbar" zu
             // laufen.
-            let createdAt = ISOTime.millis(created.updated_at) ?? Date().timeIntervalSince1970 * 1000
-            try await store.applyServerPage(id: String(created.id),
-                                            html: created.html ?? "<p><br></p>",
-                                            pageName: created.name ?? trimmed,
-                                            bookId: created.book_id ?? bookId,
-                                            chapterId: created.chapter_id ?? chapterId,
-                                            serverUpdatedAtMillis: createdAt)
-            await onServerBase(String(created.id), created.updated_at, created.html ?? "<p><br></p>")
+            try await store.applyServerPage(ServerPage(
+                id: String(created.id), html: created.html ?? "<p><br></p>",
+                pageName: created.name ?? trimmed, bookId: created.book_id ?? bookId,
+                chapterId: created.chapter_id ?? chapterId,
+                stamp: ISOTime.stamp(created.updated_at, fallback: Date().timeIntervalSince1970 * 1000)))
             phase = .idle
             await library.refreshPages()
             // Erst nach dem Refresh öffnen: `openPage` erwartet die Zeile in der
@@ -127,23 +119,10 @@ final class PageAdminController: ObservableObject {
         guard !trimmed.isEmpty else { return }
         phase = .working
         do {
-            let updated = try await api.send("/content/pages/\(id)",
-                                             method: .PUT,
-                                             body: RenamePageBody(name: trimmed),
-                                             decode: PushResponse.self)
-            // Der Rename hat `updated_at` bewegt → die lokale Basis mitziehen,
-            // sonst kollidiert der nächste Body-Push (409) an einer Änderung,
-            // die der Nutzer selbst ausgelöst hat.
-            if let existing = try await store.page(id: String(id)),
-               let renamedAt = ISOTime.millis(updated.updated_at) {
-                try await store.applyServerPage(id: String(id),
-                                                html: existing.html,
-                                                pageName: trimmed,
-                                                bookId: existing.bookId,
-                                                chapterId: existing.chapterId,
-                                                serverUpdatedAtMillis: renamedAt)
-            }
-            await onServerBase(String(id), updated.updated_at, updated.html)
+            let updated = try await pagesAPI.rename(String(id), to: trimmed)
+            try await store.renamePage(id: String(id), name: trimmed,
+                                       stamp: ISOTime.stamp(updated.updated_at, fallback: Date().timeIntervalSince1970 * 1000),
+                                       serverHtml: updated.html)
             phase = .idle
             await library.refreshPages()
             log.info("Seite umbenannt: \(id, privacy: .public)")
@@ -164,11 +143,12 @@ final class PageAdminController: ObservableObject {
         phase = .working
         deleteError = nil
         do {
-            try await api.sendVoid("/content/pages/\(id)", method: .DELETE)
+            try await pagesAPI.delete(String(id))
             // Späte Saves (Close-Handler des Editors) verwerfen, BEVOR lokal
             // gelöscht wird — sonst entstünde die Seite danach neu.
             library.forgetDeletedPage(id: id)
             try await store.deletePage(id: String(id))
+            onDeleted(String(id))
             phase = .idle
             await library.refreshPages()
             log.info("Seite gelöscht: \(id, privacy: .public)")
@@ -185,27 +165,7 @@ final class PageAdminController: ObservableObject {
     /// bekommt den generischen Text der Aktion — eine rohe Statuszeile hilft
     /// dem Schreibenden nicht.
     static func message(for error: Error, fallbackKey: String) -> String {
-        if case AuthError.server(let status, _, _) = error {
-            switch status {
-            case 403: return t("pageadmin.error.forbidden")
-            case 404: return t("pageadmin.error.notFound")
-            case 423: return t("pageadmin.error.locked")
-            default: break
-            }
-        }
-        if case AuthError.unauthorized = error { return t("pageadmin.error.forbidden") }
-        return t(fallbackKey)
+        error.userMessage(forbidden: t("pageadmin.error.forbidden"), notFound: t("pageadmin.error.notFound"),
+                          locked: t("pageadmin.error.locked"), otherwise: t(fallbackKey))
     }
-}
-
-// MARK: - Request-Bodies
-
-private struct CreatePageBody: Encodable {
-    let book_id: Int
-    let chapter_id: Int?
-    let name: String
-}
-
-private struct RenamePageBody: Encodable {
-    let name: String
 }

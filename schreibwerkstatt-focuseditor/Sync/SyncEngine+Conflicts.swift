@@ -15,35 +15,140 @@ import OSLog
 
 extension SyncEngine {
 
+    // MARK: - Konfliktliste
+
+    func recordConflict(pageId: String, serverUpdatedAt: String?, serverEditorName: String?) async {
+        // Während des Pushs lokal gelöscht → es gibt nichts mehr aufzulösen.
+        guard let stored = (try? await store.page(id: pageId)) ?? nil else { return }
+        let conflict = SyncConflict(pageId: pageId,
+                                    pageName: stored.pageName ?? stored.title,
+                                    serverUpdatedAt: serverUpdatedAt,
+                                    serverEditorName: serverEditorName)
+        if let idx = conflicts.firstIndex(where: { $0.pageId == pageId }) {
+            conflicts[idx] = conflict
+        } else {
+            conflicts.append(conflict)
+        }
+    }
+
+    /// Konflikt aufgelöst — der nächste Push nimmt die Seite wieder mit.
+    func clearConflict(pageId: String) {
+        conflicts.removeAll { $0.pageId == pageId }
+    }
+
+    /// Alles vergessen, was der Sync sich zu einer gelöschten Seite merkt. Ohne das
+    /// bliebe ein Konflikt stehen, den niemand mehr auflösen kann.
+    func forgetPage(_ pageId: String) {
+        clearConflict(pageId: pageId)
+        lockedUntil[pageId] = nil
+        autoMergeRe409[pageId] = nil
+        rejectedPushes[pageId] = nil
+        missedPages.remove(pageId)
+    }
+
+    func refreshPendingCount() async {
+        pendingCount = (try? await store.pendingCount()) ?? pendingCount
+    }
+
+    // MARK: - Ansicht
+
     /// Lokaler (ungepushter) + frischer Server-Stand eines Konflikts — Grundlage
     /// für die Nebeneinander-Ansicht der `ConflictResolutionView`. Lokal aus der
     /// Outbox (Fallback: Store), Server per Online-GET (wie `resolveConflict`).
-    /// `nil`, wenn der Server-Abruf scheitert (offline) oder kein lokaler Stand
-    /// (mehr) vorliegt — die UI zeigt dann einen Lade-/Fehlerzustand.
     struct ConflictContents: Equatable {
         let localHtml: String
         let serverHtml: String
         let serverUpdatedAt: String?
     }
 
-    func conflictContents(pageId pid: String) async -> ConflictContents? {
-        let localHtml: String
-        if let entry = ((try? await store.pendingOutbox()) ?? []).first(where: { $0.pageId == pid }) {
-            localHtml = entry.html
-        } else if let page = (try? await store.page(id: pid)) ?? nil {
-            localHtml = page.html
-        } else {
-            return nil
-        }
-        guard let serverPage = try? await api.send("/content/pages/\(pid)",
-                                                   method: .GET,
-                                                   decode: PushResponse.self) else {
-            return nil
-        }
-        return ConflictContents(localHtml: localHtml,
-                                serverHtml: serverPage.html ?? "",
-                                serverUpdatedAt: serverPage.updated_at)
+    enum ConflictLoad: Equatable {
+        case contents(ConflictContents)
+        /// Der Server kennt den Abschnitt nicht mehr (404) — es gibt nichts zu
+        /// vergleichen, nur den lokalen Text zu retten oder zu verwerfen.
+        case serverGone(localHtml: String)
+        /// Server nicht erreichbar oder kein lokaler Stand (mehr).
+        case failed
     }
+
+    func conflictContents(pageId pid: String) async -> ConflictLoad {
+        guard let localHtml = await localConflictHtml(pid) else { return .failed }
+        do {
+            let serverPage = try await pages.fetch(pid)
+            return .contents(ConflictContents(localHtml: localHtml,
+                                              serverHtml: serverPage.html ?? "",
+                                              serverUpdatedAt: serverPage.updated_at))
+        } catch let AuthError.server(status, _, _) where status == 404 {
+            return .serverGone(localHtml: localHtml)
+        } catch {
+            return .failed
+        }
+    }
+
+    private func localConflictHtml(_ pid: String) async -> String? {
+        if let entry = (try? await store.outboxEntry(id: pid)) ?? nil { return entry.html }
+        return ((try? await store.page(id: pid)) ?? nil)?.html
+    }
+
+    // MARK: - Abschnitt serverseitig gelöscht
+
+    /// Rettet den lokalen Text eines serverseitig gelöschten Abschnitts als NEUEN
+    /// Abschnitt (`POST /content/pages`) und räumt erst danach den alten lokal weg.
+    /// `beforeRemoval` läuft unmittelbar vor dem Löschen: der Aufrufer schliesst
+    /// dort den alten Abschnitt im Editor. Wirft, ohne lokal etwas zu verändern,
+    /// wenn das Anlegen scheitert. Liefert die ID des neuen Abschnitts.
+    func recreateGonePage(pageId pid: String, fallbackBookId: Int?,
+                          beforeRemoval: (String) -> Void) async throws -> Int? {
+        await editor?.flushDraftSave()
+        return try await exclusively {
+            guard let html = await localConflictHtml(pid) else { return nil }
+            let old = try await store.page(id: pid)
+            guard let bookId = old?.bookId ?? fallbackBookId else { return nil }
+            let name = old?.pageName ?? old?.title ?? t("conflict.gone.recreatedName")
+
+            let created: PushResponse
+            do {
+                created = try await pages.create(CreatePageRequest(book_id: bookId, chapter_id: old?.chapterId,
+                                                                   name: name, html: html))
+            } catch let AuthError.server(status, _, _) where status == 400 && old?.chapterId != nil {
+                // Das Kapitel ist mit dem Abschnitt verschwunden → auf Buchebene anlegen.
+                created = try await pages.create(CreatePageRequest(book_id: bookId, chapter_id: nil,
+                                                                   name: name, html: html))
+            }
+            try ensureNotSuperseded()
+            let newId = String(created.id)
+            // Die Antwort trägt den Text, wie ihn der Server abgelegt hat.
+            try await store.applyServerPage(ServerPage(
+                id: newId, html: created.html ?? html, pageName: created.name ?? name,
+                bookId: created.book_id ?? bookId, chapterId: created.chapter_id,
+                stamp: ISOTime.stamp(created.updated_at, fallback: Date().timeIntervalSince1970 * 1000)))
+
+            // Während des Anlegens weitergetippt? Dann gehört der jüngste Stand als
+            // reguläre lokale Änderung in den neuen Abschnitt.
+            await editor?.flushDraftSave()
+            if let latest = await localConflictHtml(pid), latest != html {
+                _ = try await store.save(id: newId, html: latest, baseUpdatedAt: nil)
+            }
+            beforeRemoval(pid)
+            try await removeDiscarded(pid)
+            log.info("Gelöschter Abschnitt \(pid, privacy: .public) als neuer Abschnitt \(newId, privacy: .public) angelegt")
+            return created.id
+        }
+    }
+
+    /// Verwirft den lokalen Stand eines serverseitig gelöschten Abschnitts samt
+    /// Outbox-Eintrag und Konflikt. Nur auf ausdrückliche Nutzer-Wahl.
+    func discardGonePage(pageId pid: String) async throws {
+        try await exclusively { try await removeDiscarded(pid) }
+    }
+
+    private func removeDiscarded(_ pid: String) async throws {
+        try await store.deletePage(id: pid)
+        forgetPage(pid)
+        lastError = nil
+        await refreshPendingCount()
+    }
+
+    // MARK: - Auflösung
 
     /// Manuelle Konflikt-Auflösung aus der UI. Die Wahl betrifft NUR die
     /// kollidierenden Absätze: beide Varianten rechnen denselben 3-Wege-Block-
@@ -59,63 +164,91 @@ extension SyncEngine {
     /// wirft/in den Timeout läuft. Der Force-Push bleibt damit der Ausweg aus
     /// einem „klebrigen" Konflikt mit falscher Basis (z. B. nach Serverwechsel).
     /// Verworfen wird nur auf ausdrückliche Nutzer-Wahl (CLAUDE.md).
-    func resolveConflict(pageId pid: String, keepLocal: Bool) async {
-        guard conflicts.contains(where: { $0.pageId == pid }) else { return }
+    ///
+    /// `false` = nicht aufgelöst; der Konflikt bleibt, der Grund steht in
+    /// `lastError`.
+    @discardableResult
+    func resolveConflict(pageId pid: String, keepLocal: Bool) async -> Bool {
+        // Was noch nur im Editor steht, gehört zum lokalen Stand.
+        await editor?.flushDraftSave()
+        do {
+            return try await exclusively {
+                guard conflicts.contains(where: { $0.pageId == pid }) else { return true }
+                try await resolve(pid, keepLocal: keepLocal)
+                clearConflict(pageId: pid)
+                rejectedPushes[pid] = nil
+                lastError = nil
+                await refreshPendingCount()
+                return true
+            }
+        } catch SyncSuperseded.serverSwitch {
+            return false
+        } catch {
+            lastError = error.userMessage
+            log.error("Konflikt-Auflösung \(pid, privacy: .public) fehlgeschlagen: \(error.userMessage, privacy: .public)")
+            return false
+        }
+    }
 
+    private func resolve(_ pid: String, keepLocal: Bool) async throws {
         // Frischen Server-Stand holen — liefert die exakte `updated_at`-Basis,
         // die das Überschreiben (PUT) bzw. das Übernehmen braucht.
         let serverPage: PushResponse
         do {
-            serverPage = try await api.send("/content/pages/\(pid)",
-                                            method: .GET,
-                                            decode: PushResponse.self)
+            serverPage = try await pages.fetch(pid)
         } catch let AuthError.server(status, _, _) where status == 404 {
-            // Seite serverseitig weg (PUT kann nicht anlegen). Konflikt fällt weg,
-            // der lokale Inhalt bleibt erhalten (kein Anlage-Pfad im Client).
-            clearConflict(pageId: pid)
-            lastError = t("sync.conflict.serverGone")
-            log.notice("Konflikt-Auflösung \(pid, privacy: .public): Seite serverseitig nicht (mehr) vorhanden")
-            return
-        } catch {
-            lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            log.error("Konflikt-Auflösung \(pid, privacy: .public): Server-GET fehlgeschlagen: \(self.lastError ?? "?", privacy: .public)")
-            return
+            // Seite inzwischen serverseitig weg (PUT kann nicht anlegen). Der
+            // Konflikt bleibt stehen — löschte man nur die Anzeige, erfasste ihn der
+            // nächste Sync sofort wieder. Beim erneuten Öffnen bietet das Sheet
+            // `recreateGonePage`/`discardGonePage` an.
+            try ensureNotSuperseded()
+            try await store.clearServerBaseISO(id: pid)
+            throw ResolutionError.serverGone
         }
+        try ensureNotSuperseded()
 
-        let entry = ((try? await store.pendingOutbox()) ?? []).first { $0.pageId == pid }
+        let entry = try await store.outboxEntry(id: pid)
         let serverHtml = serverPage.html ?? ""
         let outcome: MergeOutcome? = if let entry {
             await resolutionMerge(pageId: pid, local: entry.html, server: serverHtml)
         } else {
             nil
         }
+        try ensureNotSuperseded()
 
         if keepLocal {
             guard let entry else {
                 // Kein lokaler Outbox-Stand mehr (z. B. zwischenzeitlich quittiert)
                 // → nichts zu erzwingen, nur Basis auf den Server stellen.
-                try? await store.setServerBaseHtml(serverHtml, id: pid)
-                stateStore.mutate { $0.serverBaseISO[pid] = serverPage.updated_at }
-                clearConflict(pageId: pid)
+                try await store.setSyncBase(SyncBase(iso: serverPage.updated_at, ancestor: serverHtml), id: pid)
                 return
             }
-            let html = outcome?.merged ?? entry.html
-            await pushResolution(pageId: pid, html: html, merged: outcome != nil,
-                                 entry: entry, serverPage: serverPage)
+            try await pushResolution(html: outcome?.merged ?? entry.html, merged: outcome != nil,
+                                     entry: entry, serverPage: serverPage)
         } else if let entry, let outcome, let remote = outcome.mergedRemote,
                   !outcome.remoteUnchanged, remote != serverHtml {
             // Lokale Änderungen ohne Kollision bleiben erhalten → pushen.
-            await pushResolution(pageId: pid, html: remote, merged: true,
-                                 entry: entry, serverPage: serverPage)
+            try await pushResolution(html: remote, merged: true, entry: entry, serverPage: serverPage)
         } else {
             // Server-Stand übernehmen (nichts Lokales ohne Kollision übrig, oder
             // kein Merge möglich). Nutzer hat „Server übernehmen" gewählt → auch
             // eine dirty offene Seite wird ersetzt.
-            guard await adoptServerState(pageId: pid, serverPage: serverPage, entry: entry) else { return }
-            log.info("Konflikt aufgelöst (Server-Stand übernommen): \(pid, privacy: .public)")
+            try await adoptServerState(pageId: pid, serverPage: serverPage, entry: entry)
         }
+        log.info("Konflikt aufgelöst (\(keepLocal ? "lokal" : "Server", privacy: .public), \(outcome != nil ? "gemergt" : "ganze Seite", privacy: .public)): \(pid, privacy: .public)")
+    }
 
-        pendingCount = (try? await store.pendingOutbox().count) ?? pendingCount
+    enum ResolutionError: LocalizedError {
+        case serverGone
+        /// Während der Übernahme kam ein neuer lokaler Stand dazu.
+        case changedMeanwhile
+
+        var errorDescription: String? {
+            switch self {
+            case .serverGone: t("sync.conflict.serverGone")
+            case .changedMeanwhile: t("sync.conflict.changedMeanwhile")
+            }
+        }
     }
 
     /// 3-Wege-Merge für die manuelle Auflösung. `nil` = kein Merge möglich
@@ -123,7 +256,7 @@ extension SyncEngine {
     /// fällt auf das alte „alles oder nichts" zurück.
     private func resolutionMerge(pageId pid: String, local: String, server: String) async -> MergeOutcome? {
         guard let editor,
-              let base = (try? await store.serverBaseHtml(id: pid)) ?? nil,
+              let base = try? await store.serverBaseHtml(id: pid),
               !base.isEmpty else {
             log.notice("Konflikt-Auflösung \(pid, privacy: .public): kein Merge-Ancestor/Editor — ganze Seite")
             return nil
@@ -143,52 +276,44 @@ extension SyncEngine {
     /// Spiegel und Editor tragen diesen Stand schon. `merged == true`: das
     /// gepushte HTML enthält auch Server-Absätze → in den Spiegel schreiben und
     /// die offene Seite neu laden.
-    private func pushResolution(pageId pid: String, html: String, merged: Bool,
-                                entry: OutboxEntry, serverPage: PushResponse) async {
-        let req = PushRequest(html: html, expected_updated_at: serverPage.updated_at)
-        do {
-            let resp = try await api.send("/content/pages/\(pid)",
-                                          method: .PUT,
-                                          body: req,
-                                          decode: PushResponse.self)
-            let ms = ISOTime.millis(resp.updated_at) ?? entry.queuedAt
-            // Outbox atomar quittieren; Basis nur vorrücken, wenn der Eintrag
-            // unverändert war (sonst trägt ein zwischenzeitlicher Save eine
-            // andere Basis und wird beim nächsten Tick regulär gepusht).
-            let quittiert: Bool
-            if merged {
-                quittiert = (try? await store.applyMergedPush(id: pid, html: html, queuedAt: entry.queuedAt,
-                                                              serverUpdatedAtMillis: ms)) ?? false
-            } else {
-                quittiert = (try? await store.markPushed(id: pid, queuedAt: entry.queuedAt,
-                                                         serverUpdatedAtMillis: ms)) ?? false
-            }
-            if quittiert {
-                try? await store.setServerBaseHtml(html, id: pid)
-                stateStore.mutate { $0.serverBaseISO[pid] = resp.updated_at }
-                if merged {
-                    // Der Editor trägt noch `entry.html`. Lehnt er den Reload ab
-                    // (inzwischen getippt) oder liegt schon ein neuer Save vor,
-                    // wird `entry.html` der Ancestor und die ISO-Basis bleibt alt
-                    // → der nächste Push merged nur die jüngsten Zeichen ein.
-                    let fallback = BaseSnapshot(iso: serverPage.updated_at, ancestor: entry.html)
-                    await reloadOpenPageOrRevertBase(pid, html: html, ms: ms, previous: fallback)
-                }
-            } else if merged {
-                // Save während des PUT: der neue Eintrag schreibt `entry.html`
-                // fort (wie im Auto-Merge-Pfad) → Ancestor, ISO-Basis bleibt alt.
-                try? await store.setServerBaseHtml(entry.html, id: pid)
-            }
-            clearConflict(pageId: pid)
-            lastError = nil
-            lastSyncedAt = Date()
-            log.info("Konflikt aufgelöst (\(merged ? "gemergt" : "lokaler Stand erzwungen", privacy: .public)): \(pid, privacy: .public)")
-        } catch {
-            // Push misslungen (z. B. erneutes Rennen) → Konflikt bleibt
-            // bestehen, der Nutzer kann es erneut versuchen.
-            lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            log.error("Konflikt-Push \(pid, privacy: .public) fehlgeschlagen: \(self.lastError ?? "?", privacy: .public)")
+    private func pushResolution(html: String, merged: Bool,
+                                entry: OutboxEntry, serverPage: PushResponse) async throws {
+        let pid = entry.pageId
+        let resp = try await pages.update(pid, PushRequest(html: html, expected_updated_at: serverPage.updated_at))
+        try ensureNotSuperseded()
+        let stamp = ISOTime.stamp(resp.updated_at, fallback: entry.queuedAt)
+        guard merged else {
+            try await store.markPushed(entry, stamp: stamp)
+            return
         }
+        // `false` = Save während des PUT; dessen Basis hat der Store gesetzt.
+        guard try await store.applyMergedPush(entry, html: html, stamp: stamp) else { return }
+        // Der Editor trägt noch `entry.html`. Lehnt er den Reload ab (inzwischen
+        // getippt) oder liegt schon ein neuer Save vor, wird `entry.html` der
+        // Ancestor und die ISO-Basis bleibt alt → der nächste Push merged nur die
+        // jüngsten Zeichen ein.
+        await reloadOpenPageOrRevertBase(pid, html: html, ms: stamp.millis,
+                                         previous: SyncBase(iso: serverPage.updated_at, ancestor: entry.html))
+    }
+
+    /// Vorlauf einer Wiederherstellung: Draft sichern (`flush`), pushen — und den
+    /// Server-Stempel liefern, den der Nutzer beim Bestätigen vor sich hatte
+    /// (`expected_updated_at` am Restore).
+    ///
+    /// Der Durchlauf selbst bewegt die Basis: durch den eigenen Push (gehört zum
+    /// gesehenen Stand → neuer Stempel) oder durch eine fremde Änderung, die der
+    /// Pull bzw. Merge eben erst hereinholt (nie gesehen → alter Stempel, der
+    /// Server antwortet 409 und der Nutzer wird gefragt). Unterscheidbar am
+    /// Ancestor: nach einem reinen eigenen Push ist er genau das gepushte HTML.
+    func prepareRestore(pageId pid: String, flush: () async -> Void) async -> String? {
+        let seen = try? await store.serverBaseISO(id: pid)
+        await flush()
+        let own = (try? await store.outboxEntry(id: pid)) ?? nil
+        await syncNow(manual: true)
+        let now = (try? await store.syncBase(id: pid)) ?? SyncBase()
+        guard let seen else { return now.iso }
+        guard let own, now.ancestor == own.html else { return seen }
+        return now.iso ?? seen
     }
 
     /// Nach einer serverseitig wiederhergestellten früheren Fassung: den
@@ -201,46 +326,38 @@ extension SyncEngine {
     /// der verworfene lokale Stand selbst als Revision am Server liegt.
     @discardableResult
     func adoptServerStateAfterRestore(pageId pid: String) async -> Bool {
-        guard let encodedId = pid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let serverPage = try? await api.send("/content/pages/\(encodedId)",
-                                                   method: .GET,
-                                                   decode: PushResponse.self) else {
-            log.notice("Restore-Übernahme \(pid, privacy: .public): Server-GET fehlgeschlagen — regulärer Pull holt nach")
+        do {
+            try await exclusively {
+                let serverPage = try await pages.fetch(pid)
+                try ensureNotSuperseded()
+                let entry = try await store.outboxEntry(id: pid)
+                try await adoptServerState(pageId: pid, serverPage: serverPage, entry: entry)
+                clearConflict(pageId: pid)
+                lastError = nil
+                await refreshPendingCount()
+            }
+            return true
+        } catch {
+            // Der Pull holt die Seite nach, sobald lokal nichts mehr offen ist.
+            missedPages.insert(pid)
+            log.notice("Restore-Übernahme \(pid, privacy: .public) fehlgeschlagen: \(error.localizedDescription, privacy: .public)")
             return false
         }
-        let entry = ((try? await store.pendingOutbox()) ?? []).first { $0.pageId == pid }
-        return await adoptServerState(pageId: pid, serverPage: serverPage, entry: entry)
     }
 
-    /// Server-Stand lokal übernehmen, den Outbox-Eintrag droppen (falls seit dem
-    /// Lesen unverändert), Basis vorrücken, Konflikt lösen und die offene Seite
-    /// — auch dirty — neu laden. Erst lokal schreiben, DANN die Basis vorrücken:
-    /// sonst bliebe bei einem fehlgeschlagenen Write der alte lokale Stand mit
-    /// vorgerückter Basis zurück und käme über einen 409-Re-Merge wieder hoch.
+    /// Server-Stand samt Basis übernehmen, den Outbox-Eintrag verwerfen und die
+    /// offene Seite — auch dirty — neu laden. Der Store macht das in EINER
+    /// Transaktion und nur, wenn seit dem Lesen kein neuer Save dazukam.
     private func adoptServerState(pageId pid: String, serverPage: PushResponse,
-                                  entry: OutboxEntry?) async -> Bool {
-        let serverHtml = serverPage.html ?? ""
-        let ms = ISOTime.millis(serverPage.updated_at) ?? 0
-        do {
-            try await store.applyServerPage(id: pid, html: serverHtml,
-                                            pageName: nil, bookId: nil, chapterId: nil,
-                                            serverUpdatedAtMillis: ms)
-            if let entry {
-                try await store.markPushed(id: pid, queuedAt: entry.queuedAt, serverUpdatedAtMillis: ms)
-            }
-        } catch {
-            lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            log.error("Server-Stand \(pid, privacy: .public) lokal übernehmen fehlgeschlagen: \(self.lastError ?? "?", privacy: .public)")
-            return false
+                                  entry: OutboxEntry?) async throws {
+        let page = ServerPage(id: pid, html: serverPage.html ?? "",
+                              stamp: ISOTime.stamp(serverPage.updated_at,
+                                                   fallback: Date().timeIntervalSince1970 * 1000))
+        guard try await store.adoptServerPage(page, replacing: entry?.queuedAt) else {
+            throw ResolutionError.changedMeanwhile
         }
-        try? await store.setServerBaseHtml(serverHtml, id: pid)
-        stateStore.mutate { $0.serverBaseISO[pid] = serverPage.updated_at }
-        clearConflict(pageId: pid)
-        lastError = nil
         if editor?.openPageId == pid {
-            await editor?.reloadPage(pageId: pid, html: serverHtml, baseUpdatedAt: ms, force: true)
+            await editor?.reloadPage(pageId: pid, html: page.html, baseUpdatedAt: page.stamp.millis, force: true)
         }
-        pendingCount = (try? await store.pendingOutbox().count) ?? pendingCount
-        return true
     }
 }

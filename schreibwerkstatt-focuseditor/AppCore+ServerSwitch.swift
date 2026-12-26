@@ -22,7 +22,7 @@ extension AppCore {
     /// Buchauswahl auf den Namespace des NEUEN Servers umschalten. Ohne das pollt
     /// der Client weiter die Buch-IDs des alten Servers (→ `NO_BOOK_ACCESS`-Flut).
     /// Voraussetzung: `ServerConfig.baseURLString` zeigt bereits auf den neuen
-    /// Server (der Aufrufer setzt URL + meldet ab, bevor er das hier ruft).
+    /// Server (`changeServer(to:)` bzw. der Login setzt sie vorher).
     ///
     /// Objekt-Identitäten bleiben erhalten (Store/Sync/Library tauschen nur ihre
     /// zugrundeliegenden Dateien) → Bridge- und Controller-Bindungen bleiben gültig.
@@ -44,6 +44,24 @@ extension AppCore {
         // wenn der neue Server enabled liefert UND noch nichts mounted ist.
         bridge.resetSpellcheckDeferred()
         await rebindStoresToCurrentServer(context: "Server-Wechsel")
+    }
+
+    /// Server-Wechsel aus den Einstellungen: erst den offenen Abschnitt lokal
+    /// sichern und schliessen, dann Adresse, Anmeldung und Spiegel umstellen.
+    /// `false` = das Sichern schlug fehl — es wurde NICHTS umgestellt, der Text
+    /// steht weiter in der Schreibfläche (er läge sonst nirgends mehr).
+    func changeServer(to url: URL) async -> Bool {
+        // Text, der nur noch im Speicher liegt, überlebte das Umhängen nicht.
+        guard await bridge.closePage(), !bridge.rescue.hasUnsafeText else { return false }
+        ServerConfig.baseURLString = url.absoluteString
+        // Token ist serverspezifisch → sauberer Re-Login am neuen Server.
+        // Der Abschnitt ist schon zu; ohne `await` dazwischen geht kein Request mit
+        // dem alten Token an die neue Adresse.
+        auth.endSession()
+        // Sonst pollte der Sync weiter die Buch-IDs des alten Servers
+        // (→ `NO_BOOK_ACCESS`).
+        await switchServer()
+        return true
     }
 
     /// Schaltet nur um, wenn sich der Server-Namespace seit dem letzten Binden
@@ -74,6 +92,7 @@ extension AppCore {
         // auf dem MainActor kann kein Heartbeat-Tick einhaken und den alten
         // `pending`-Wert nach dem Purge zurückschreiben. `reset()` zieht den
         // In-Memory-Puffer danach aus den (nun leeren) Defaults nach.
+        await bridge.rescue.discardAll()
         LocalDataPurge.purgeServerNamespace()
         writingTime.reset()
         await rebindStoresToCurrentServer(context: "Konto-Löschung")
@@ -97,16 +116,51 @@ extension AppCore {
     private func rebindStoresToCurrentServer(context: String) async {
         bridge.clearDeletedPages()
         do {
-            try await store.switchToCurrentServer()
+            try await bridge.rescue.rebind(to: AppSupport.rescueDir()) {
+                try await store.switchToCurrentServer()
+            }
         } catch {
             AppLog.store.error("\(context, privacy: .public): Store nicht öffenbar — \(error.localizedDescription, privacy: .public)")
             sync.haltAfterFailedStoreSwitch()
             library.reloadForCurrentServer()
             return
         }
+        // Import VOR dem Neustart des Syncs; `resetForFullPull` ohne `await` direkt
+        // danach, damit kein Tick dazwischen auf den alten Cursorn losläuft.
+        let needsFullPull = await importFallbackIfNeeded()
+        await bridge.rescue.restoreAll()
         sync.reloadForCurrentServer()
+        if needsFullPull { sync.resetForFullPull() }
         library.reloadForCurrentServer()
         boundSlug = ServerNamespace.currentSlug
+    }
+
+    /// Ungepushten Text aus dem Ersatzspeicher in die Datenbank holen, falls eine
+    /// frühere Sitzung sie nicht öffnen konnte. Idempotent, No-op ohne Ersatzdatei.
+    /// `true` = der Aufrufer muss `sync.resetForFullPull()` auslösen.
+    func importFallbackIfNeeded() async -> Bool {
+        guard let database = store as? GRDBLocalStore else { return false }
+        let dir = AppSupport.serverDir()
+        let file = dir.appendingPathComponent(FallbackSnapshot.filename)
+        guard let snapshot = FallbackSnapshot.load(from: file) else { return false }
+        let stateFile = dir.appendingPathComponent(SyncStateStore.fallbackFilename)
+        do {
+            let rest = try await database.importFallback(snapshot)
+            // Ohne eigenen Sync-Zustand schrieb eine ältere App-Version Cursor und
+            // Basen in den gemeinsamen → die stehen vor dem Inhalt der Datenbank.
+            // Ein zurückgestellter Rest hat den Voll-Pull schon hinter sich.
+            let isLegacy = snapshot.ancestors == nil
+            // Die Basen gehen in der Datenbank mit weg, und zwar BEVOR die Datei
+            // ersetzt ist: bricht es dazwischen ab, wiederholt der nächste Start.
+            if isLegacy { try await database.clearAllServerBaseISOs() }
+            try rest.replace(at: file)
+            try? FileManager.default.removeItem(at: stateFile)
+            AppLog.store.notice("Ersatzspeicher übernommen: \(snapshot.outbox.count - rest.outbox.count, privacy: .public) Abschnitte, \(rest.outbox.count, privacy: .public) zurückgestellt")
+            return isLegacy
+        } catch {
+            AppLog.store.error("Ersatzspeicher nicht übernommen (nächster Start versucht erneut): \(error.localizedDescription, privacy: .public)")
+            return false
+        }
     }
 
     /// Vor jedem Umhängen des Spiegels: den offenen Draft sichern (awaitbar) und
@@ -118,7 +172,7 @@ extension AppCore {
     private func closeOpenPageBeforeRebind() async {
         guard bridge.openPageId != nil else { return }
         await bridge.flushDraftSave()
-        await bridge.closePage()
+        await bridge.closePage(force: true)
     }
 
     /// Lokalen Spiegel manuell zurücksetzen (auf Nutzerwunsch): Alle lokalen
@@ -133,8 +187,11 @@ extension AppCore {
         await closeOpenPageBeforeRebind()
         await sync.suspendForServerSwitch()
         lektorat.reset()
-        writingTime.reset()
+        // Reihenfolge wie in `purgeLocalDataForCurrentServer`: `reset()` liest den
+        // Puffer aus den dann leeren Defaults neu ein.
+        await bridge.rescue.discardAll()
         LocalDataPurge.purgeServerNamespace()
+        writingTime.reset()
         await rebindStoresToCurrentServer(context: "Lokaler Spiegel-Reset")
     }
 

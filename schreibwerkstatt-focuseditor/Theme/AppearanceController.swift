@@ -11,7 +11,7 @@
 
 import SwiftUI
 import AppKit
-import Combine
+import Observation
 
 /// Drei Modi: dem System folgen, oder Hell/Dunkel erzwingen.
 enum AppearanceMode: String, CaseIterable, Identifiable {
@@ -41,11 +41,12 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
 }
 
 /// Hält die gewählte Appearance, persistiert sie und wendet sie app-weit an.
+@Observable
 @MainActor
-final class AppearanceController: ObservableObject {
+final class AppearanceController {
     private static let storageKey = "appearanceMode"
 
-    @Published var mode: AppearanceMode {
+    var mode: AppearanceMode {
         didSet {
             UserDefaults.standard.set(mode.rawValue, forKey: Self.storageKey)
             apply()

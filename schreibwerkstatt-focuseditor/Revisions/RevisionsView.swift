@@ -17,17 +17,24 @@
 import SwiftUI
 
 struct RevisionsView: View {
-    @EnvironmentObject private var store: PageRevisionStore
-    @EnvironmentObject private var library: LibraryStore
+    @Environment(PageRevisionStore.self) private var store
+    @Environment(LibraryStore.self) private var library
 
     /// Wird nach erfolgreichem Wiederherstellen gerufen (Sync + Reload der
     /// offenen Seite) — verdrahtet der Aufrufer, damit die View nichts von
     /// SyncEngine und Bridge wissen muss.
     let onRestored: () -> Void
+    /// Offener Sync-Konflikt der Seite → Wiederherstellen gesperrt; der Aufruf
+    /// öffnet die Konflikt-Auflösung. `nil` = kein Konflikt.
+    let onInspectConflict: (() -> Void)?
     let onClose: () -> Void
 
     @State private var selected: Int?
     @State private var confirmingRestore: PageRevision?
+    /// Fassung, deren Wiederherstellen eine fremde Änderung ersetzen würde (409).
+    @State private var conflictingRestore: PageRevision?
+    /// Fassung, die laut Server schon der aktuelle Stand ist (statt Schliessen).
+    @State private var unchangedRevision: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -36,6 +43,16 @@ struct RevisionsView: View {
             content
             Divider()
             footer
+                // Eigener Träger: zwei Alerts an derselben View verdrängen sich.
+                .alert(t("revisions.conflictTitle"), isPresented: conflictBinding) {
+                    Button(t("general.cancel"), role: .cancel) { reloadAfterConflict() }
+                    Button(t("revisions.restoreAnyway"), role: .destructive) {
+                        if let revision = conflictingRestore { restore(revision, force: true) }
+                        conflictingRestore = nil
+                    }
+                } message: {
+                    Text(t("revisions.conflictMessage"))
+                }
         }
         .frame(width: 720, height: 460)
         .background(BrandColor.bg)
@@ -150,29 +167,64 @@ struct RevisionsView: View {
         HStack {
             // Der Hinweis nimmt dem Knopf die Angst: Wiederherstellen ist selbst
             // eine Revision, der überschriebene Stand bleibt erhalten.
-            Text(t("revisions.footerHint"))
+            // War die gewählte Fassung schon der aktuelle Stand, steht das hier.
+            // Ein offener Konflikt sperrt und geht darum vor.
+            Text(footerText)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(onInspectConflict == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(BrandColor.warning))
+                .fixedSize(horizontal: false, vertical: true)
+            if let onInspectConflict {
+                Button(t("revisions.inspectConflict"), action: onInspectConflict)
+                    .disabled(store.isRestoring)
+            }
             Spacer()
             if store.isRestoring { ProgressView().controlSize(.small) }
             Button(t("revisions.restore")) {
                 confirmingRestore = store.revisions.first { $0.id == selected }
             }
-            .disabled(selected == nil || store.isRestoring)
+            .disabled(selected == nil || store.isRestoring || onInspectConflict != nil)
             .keyboardShortcut(.defaultAction)
         }
         .padding(16)
     }
 
+    private var footerText: String {
+        if onInspectConflict != nil { return t("revisions.blockedByConflict") }
+        if unchangedRevision != nil && unchangedRevision == selected { return t("revisions.unchanged") }
+        return t("revisions.footerHint")
+    }
+
     // MARK: - Aktionen
 
-    private func restore(_ revision: PageRevision) {
+    private func restore(_ revision: PageRevision, force: Bool = false) {
         Task {
-            if await store.restore(revisionId: revision.id) {
+            switch await store.restore(revisionId: revision.id, force: force) {
+            case .restored:
                 onRestored()
                 onClose()
+            case .unchanged:
+                onRestored()
+                unchangedRevision = revision.id
+            case .conflict:
+                conflictingRestore = revision
+            case .syncConflict, .failed:
+                break   // Hinweis steht im Fuss bzw. in `store.phase`
             }
         }
+    }
+
+    /// Abgebrochen: die fremde Änderung ist eine neue Fassung, die in der Liste
+    /// noch fehlt. Auswahl leeren, weil das Laden auch die Vorschau verwirft.
+    private func reloadAfterConflict() {
+        conflictingRestore = nil
+        selected = nil
+        guard let pageId = store.pageId else { return }
+        Task { await store.load(pageId: pageId) }
+    }
+
+    private var conflictBinding: Binding<Bool> {
+        Binding(get: { conflictingRestore != nil },
+                set: { if !$0 { conflictingRestore = nil } })
     }
 
     private var confirmBinding: Binding<Bool> {
@@ -237,10 +289,10 @@ private struct RevisionRow: View {
         var parts: [String] = []
         // Benannte Revision: der Titel ist das Label, das Datum wandert hierher.
         if revision.pinnedTitle != nil { parts.append(timeLabel) }
-        if revision.source == "restore" { parts.append(t("revisions.source.restore")) }
+        if revision.hasSpecialOrigin, let origin = revision.originLabel { parts.append(origin) }
         if let chars = revision.chars { parts.append(NumberText.plural(chars, "picker.chars")) }
         if let client = revision.client, !client.isEmpty { parts.append(client) }
-        else if let source = revision.source, !source.isEmpty, source != "restore" { parts.append(source) }
+        else if !revision.hasSpecialOrigin, let origin = revision.originLabel { parts.append(origin) }
         return parts.isEmpty ? "—" : parts.joined(separator: " · ")
     }
 }

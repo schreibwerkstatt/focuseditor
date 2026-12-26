@@ -25,8 +25,7 @@ final class SourceFileSizeTests: XCTestCase {
     /// Limit überschreiten (der zweite Test wacht darüber, dass ein Eintrag
     /// wieder verschwindet, sobald die Datei unters Limit fällt).
     /// Aktuell leer — der frühere Eintrag `WebAssets+IndexHTML.swift` ist weg:
-    /// das Boot-Modul liegt jetzt als Fragmente in `WebAssets+Glue*.swift`
-    /// (byte-identisches Ergebnis, `WebAssetsSyntaxTests` prüft es mit `node --check`).
+    /// das Boot-Modul liegt jetzt als JavaScript in `Web/Glue/`.
     private let allowedOverLimit: [String: String] = [:]
 
     func testSwiftSourceFilesStayUnderLineLimit() throws {

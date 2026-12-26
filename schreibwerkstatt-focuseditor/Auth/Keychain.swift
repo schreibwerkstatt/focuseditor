@@ -20,8 +20,8 @@ enum Keychain {
         var errorDescription: String? {
             switch self {
             case .unexpectedStatus(let status):
-                let msg = SecCopyErrorMessageString(status, nil) as String? ?? "unbekannt"
-                return "Keychain-Fehler (\(status)): \(msg)"
+                let detail = SecCopyErrorMessageString(status, nil) as String? ?? "?"
+                return t("error.keychain", ["status": "\(status)", "detail": detail])
             }
         }
     }
@@ -41,10 +41,9 @@ enum Keychain {
             // den auch `read`/`delete` setzen, damit alle drei Queries deterministisch
             // denselben Eintrag treffen (sonst greift der Duplikat-Fallback unten).
             kSecAttrSynchronizable as String: false,
-            // Nur bei entsperrtem Gerät lesbar und nicht in Backups/iCloud. Der
-            // Sync läuft nur bei aktivem Fenster (nie im Hintergrund/gesperrt),
-            // darum genügt `WhenUnlocked` — strenger als `AfterFirstUnlock`, ohne
-            // Funktionsverlust: das Token ist bei gesperrtem Bildschirm unlesbar.
+            // Nur bei entsperrtem Gerät lesbar und nicht in Backups/iCloud. Pollt der
+            // Sync bei gesperrtem Bildschirm ins Leere, ist nichts verloren: ein 401
+            // auf einen Request OHNE Token verwirft nichts (`handleUnauthorized`).
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
 

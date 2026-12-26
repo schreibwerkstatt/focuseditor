@@ -34,27 +34,37 @@
 		7E0000000000000000000058 /* ContentAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000048 /* ContentAPI.swift */; };
 		7E0000000000000000000059 /* Reachability.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000049 /* Reachability.swift */; };
 		7E000000000000000000005A /* SyncPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000004A /* SyncPreferences.swift */; };
+		7E0000000000000000000241 /* HTMLText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000240 /* HTMLText.swift */; };
+		7E0000000000000000000251 /* TextRescue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000250 /* TextRescue.swift */; };
+		7E0000000000000000000243 /* InMemoryLocalStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000242 /* InMemoryLocalStore.swift */; };
+		7E0000000000000000000245 /* GRDBLocalStore+Schema.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000244 /* GRDBLocalStore+Schema.swift */; };
+		7E0000000000000000000247 /* SerialGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000246 /* SerialGate.swift */; };
+		7E0000000000000000000249 /* ResumeOnce.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000248 /* ResumeOnce.swift */; };
+		7E000000000000000000024B /* SyncEngine+Failures.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000024A /* SyncEngine+Failures.swift */; };
+		7E000000000000000000024D /* PagesAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000024C /* PagesAPI.swift */; };
+		7E000000000000000000024F /* DayKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000024E /* DayKey.swift */; };
 		7E0000000000000000000231 /* SyncCadence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000230 /* SyncCadence.swift */; };
 		7E000000000000000000005B /* EditorBridge+Proxies.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000004B /* EditorBridge+Proxies.swift */; };
 		7E0000000000000000000090 /* EditorBridge+Ops.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000080 /* EditorBridge+Ops.swift */; };
 		7E0000000000000000000091 /* EditorBridge+Events.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000081 /* EditorBridge+Events.swift */; };
 		7E0000000000000000000092 /* EditorBridge+Params.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000082 /* EditorBridge+Params.swift */; };
 		7E0000000000000000000093 /* EditorBridge+Recents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000083 /* EditorBridge+Recents.swift */; };
-		7E000000000000000000005C /* WebAssets+BridgeFacade.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000004C /* WebAssets+BridgeFacade.swift */; };
+		7E000000000000000000005C /* bridge-facade.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000004C /* bridge-facade.js */; };
 		7E000000000000000000005D /* WebAssets+IndexHTML.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000004D /* WebAssets+IndexHTML.swift */; };
 		7E0000000000000000000070 /* WritingTimeTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000060 /* WritingTimeTracker.swift */; };
 		7E0000000000000000000071 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000061 /* LibraryStore.swift */; };
 		7E0000000000000000000073 /* PagePickerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000063 /* PagePickerModel.swift */; };
 		7E0000000000000000000210 /* Shortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000211 /* Shortcuts.swift */; };
 		7E0000000000000000000212 /* ServerScopedKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000213 /* ServerScopedKeys.swift */; };
-		7E000000000000000000022C /* WebAssets+GlueSynonyms.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000022D /* WebAssets+GlueSynonyms.swift */; };
-		7E000000000000000000022A /* WebAssets+GlueMount.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000022B /* WebAssets+GlueMount.swift */; };
-		7E0000000000000000000228 /* WebAssets+GlueStats.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000229 /* WebAssets+GlueStats.swift */; };
-		7E0000000000000000000226 /* WebAssets+GlueTypography.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000227 /* WebAssets+GlueTypography.swift */; };
-		7E0000000000000000000224 /* WebAssets+GlueEvents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000225 /* WebAssets+GlueEvents.swift */; };
-		7E0000000000000000000222 /* WebAssets+GlueHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000223 /* WebAssets+GlueHistory.swift */; };
-		7E0000000000000000000220 /* WebAssets+GlueCaret.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000221 /* WebAssets+GlueCaret.swift */; };
-		7E000000000000000000021E /* WebAssets+GlueSpellcheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000021F /* WebAssets+GlueSpellcheck.swift */; };
+		7E000000000000000000022C /* glue-synonyms.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000022D /* glue-synonyms.js */; };
+		7E00000000000000000002F1 /* boot.css in Resources */ = {isa = PBXBuildFile; fileRef = 7E00000000000000000002F0 /* boot.css */; };
+		7E000000000000000000022A /* glue-mount.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000022B /* glue-mount.js */; };
+		7E0000000000000000000228 /* glue-stats.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000229 /* glue-stats.js */; };
+		7E0000000000000000000226 /* glue-typography.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000227 /* glue-typography.js */; };
+		7E0000000000000000000224 /* glue-events.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000225 /* glue-events.js */; };
+		7E0000000000000000000222 /* glue-history.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000223 /* glue-history.js */; };
+		7E0000000000000000000220 /* glue-caret.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000221 /* glue-caret.js */; };
+		7E000000000000000000021E /* glue-spellcheck.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E000000000000000000021F /* glue-spellcheck.js */; };
 		7E0000000000000000000218 /* ServerSeededChoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000219 /* ServerSeededChoice.swift */; };
 		7E0000000000000000000216 /* JobPolling.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000217 /* JobPolling.swift */; };
 		7E0000000000000000000214 /* AppLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000215 /* AppLog.swift */; };
@@ -107,27 +117,37 @@
 		7E0000000000000000000048 /* ContentAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ContentAPI.swift; path = "schreibwerkstatt-focuseditor/Content/ContentAPI.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000049 /* Reachability.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Reachability.swift; path = "schreibwerkstatt-focuseditor/Sync/Reachability.swift"; sourceTree = SOURCE_ROOT; };
 		7E000000000000000000004A /* SyncPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SyncPreferences.swift; path = "schreibwerkstatt-focuseditor/Sync/SyncPreferences.swift"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000240 /* HTMLText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "HTMLText.swift"; path = "schreibwerkstatt-focuseditor/Store/HTMLText.swift"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000250 /* TextRescue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TextRescue.swift"; path = "schreibwerkstatt-focuseditor/Store/TextRescue.swift"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000242 /* InMemoryLocalStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "InMemoryLocalStore.swift"; path = "schreibwerkstatt-focuseditor/Store/InMemoryLocalStore.swift"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000244 /* GRDBLocalStore+Schema.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GRDBLocalStore+Schema.swift"; path = "schreibwerkstatt-focuseditor/Store/GRDBLocalStore+Schema.swift"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000246 /* SerialGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SerialGate.swift"; path = "schreibwerkstatt-focuseditor/Sync/SerialGate.swift"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000248 /* ResumeOnce.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ResumeOnce.swift"; path = "schreibwerkstatt-focuseditor/Sync/ResumeOnce.swift"; sourceTree = SOURCE_ROOT; };
+		7E000000000000000000024A /* SyncEngine+Failures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SyncEngine+Failures.swift"; path = "schreibwerkstatt-focuseditor/Sync/SyncEngine+Failures.swift"; sourceTree = SOURCE_ROOT; };
+		7E000000000000000000024C /* PagesAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PagesAPI.swift"; path = "schreibwerkstatt-focuseditor/Content/PagesAPI.swift"; sourceTree = SOURCE_ROOT; };
+		7E000000000000000000024E /* DayKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DayKey.swift"; path = "schreibwerkstatt-focuseditor/Writing/DayKey.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000230 /* SyncCadence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SyncCadence.swift; path = "schreibwerkstatt-focuseditor/Sync/SyncCadence.swift"; sourceTree = SOURCE_ROOT; };
 		7E000000000000000000004B /* EditorBridge+Proxies.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "EditorBridge+Proxies.swift"; path = "schreibwerkstatt-focuseditor/Web/EditorBridge+Proxies.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000080 /* EditorBridge+Ops.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "EditorBridge+Ops.swift"; path = "schreibwerkstatt-focuseditor/Web/EditorBridge+Ops.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000081 /* EditorBridge+Events.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "EditorBridge+Events.swift"; path = "schreibwerkstatt-focuseditor/Web/EditorBridge+Events.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000082 /* EditorBridge+Params.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "EditorBridge+Params.swift"; path = "schreibwerkstatt-focuseditor/Web/EditorBridge+Params.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000083 /* EditorBridge+Recents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "EditorBridge+Recents.swift"; path = "schreibwerkstatt-focuseditor/Web/EditorBridge+Recents.swift"; sourceTree = SOURCE_ROOT; };
-		7E000000000000000000004C /* WebAssets+BridgeFacade.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebAssets+BridgeFacade.swift"; path = "schreibwerkstatt-focuseditor/Web/WebAssets+BridgeFacade.swift"; sourceTree = SOURCE_ROOT; };
+		7E000000000000000000004C /* bridge-facade.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "bridge-facade.js"; path = "schreibwerkstatt-focuseditor/Web/Glue/bridge-facade.js"; sourceTree = SOURCE_ROOT; };
 		7E000000000000000000004D /* WebAssets+IndexHTML.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebAssets+IndexHTML.swift"; path = "schreibwerkstatt-focuseditor/Web/WebAssets+IndexHTML.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000060 /* WritingTimeTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = WritingTimeTracker.swift; path = "schreibwerkstatt-focuseditor/Writing/WritingTimeTracker.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000061 /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LibraryStore.swift; path = "schreibwerkstatt-focuseditor/Library/LibraryStore.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000063 /* PagePickerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PagePickerModel.swift; path = "schreibwerkstatt-focuseditor/Library/PagePickerModel.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000211 /* Shortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Shortcuts.swift; path = "schreibwerkstatt-focuseditor/Shortcuts.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000213 /* ServerScopedKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ServerScopedKeys.swift; path = "schreibwerkstatt-focuseditor/Auth/ServerScopedKeys.swift"; sourceTree = SOURCE_ROOT; };
-		7E000000000000000000022D /* WebAssets+GlueSynonyms.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebAssets+GlueSynonyms.swift"; path = "schreibwerkstatt-focuseditor/Web/WebAssets+GlueSynonyms.swift"; sourceTree = SOURCE_ROOT; };
-		7E000000000000000000022B /* WebAssets+GlueMount.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebAssets+GlueMount.swift"; path = "schreibwerkstatt-focuseditor/Web/WebAssets+GlueMount.swift"; sourceTree = SOURCE_ROOT; };
-		7E0000000000000000000229 /* WebAssets+GlueStats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebAssets+GlueStats.swift"; path = "schreibwerkstatt-focuseditor/Web/WebAssets+GlueStats.swift"; sourceTree = SOURCE_ROOT; };
-		7E0000000000000000000227 /* WebAssets+GlueTypography.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebAssets+GlueTypography.swift"; path = "schreibwerkstatt-focuseditor/Web/WebAssets+GlueTypography.swift"; sourceTree = SOURCE_ROOT; };
-		7E0000000000000000000225 /* WebAssets+GlueEvents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebAssets+GlueEvents.swift"; path = "schreibwerkstatt-focuseditor/Web/WebAssets+GlueEvents.swift"; sourceTree = SOURCE_ROOT; };
-		7E0000000000000000000223 /* WebAssets+GlueHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebAssets+GlueHistory.swift"; path = "schreibwerkstatt-focuseditor/Web/WebAssets+GlueHistory.swift"; sourceTree = SOURCE_ROOT; };
-		7E0000000000000000000221 /* WebAssets+GlueCaret.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebAssets+GlueCaret.swift"; path = "schreibwerkstatt-focuseditor/Web/WebAssets+GlueCaret.swift"; sourceTree = SOURCE_ROOT; };
-		7E000000000000000000021F /* WebAssets+GlueSpellcheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WebAssets+GlueSpellcheck.swift"; path = "schreibwerkstatt-focuseditor/Web/WebAssets+GlueSpellcheck.swift"; sourceTree = SOURCE_ROOT; };
+		7E000000000000000000022D /* glue-synonyms.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "glue-synonyms.js"; path = "schreibwerkstatt-focuseditor/Web/Glue/glue-synonyms.js"; sourceTree = SOURCE_ROOT; };
+		7E00000000000000000002F0 /* boot.css */ = {isa = PBXFileReference; lastKnownFileType = text.css; name = boot.css; path = "schreibwerkstatt-focuseditor/Web/Glue/boot.css"; sourceTree = SOURCE_ROOT; };
+		7E000000000000000000022B /* glue-mount.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "glue-mount.js"; path = "schreibwerkstatt-focuseditor/Web/Glue/glue-mount.js"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000229 /* glue-stats.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "glue-stats.js"; path = "schreibwerkstatt-focuseditor/Web/Glue/glue-stats.js"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000227 /* glue-typography.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "glue-typography.js"; path = "schreibwerkstatt-focuseditor/Web/Glue/glue-typography.js"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000225 /* glue-events.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "glue-events.js"; path = "schreibwerkstatt-focuseditor/Web/Glue/glue-events.js"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000223 /* glue-history.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "glue-history.js"; path = "schreibwerkstatt-focuseditor/Web/Glue/glue-history.js"; sourceTree = SOURCE_ROOT; };
+		7E0000000000000000000221 /* glue-caret.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "glue-caret.js"; path = "schreibwerkstatt-focuseditor/Web/Glue/glue-caret.js"; sourceTree = SOURCE_ROOT; };
+		7E000000000000000000021F /* glue-spellcheck.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "glue-spellcheck.js"; path = "schreibwerkstatt-focuseditor/Web/Glue/glue-spellcheck.js"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000219 /* ServerSeededChoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ServerSeededChoice.swift; path = "schreibwerkstatt-focuseditor/Theme/ServerSeededChoice.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000217 /* JobPolling.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = JobPolling.swift; path = "schreibwerkstatt-focuseditor/Jobs/JobPolling.swift"; sourceTree = SOURCE_ROOT; };
 		7E0000000000000000000215 /* AppLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppLog.swift; path = "schreibwerkstatt-focuseditor/AppLog.swift"; sourceTree = SOURCE_ROOT; };
@@ -202,7 +222,7 @@
 				7E0000000000000000000025 /* MiniZip.swift */,
 				7E0000000000000000000026 /* SyncState.swift */,
 				7E0000000000000000000027 /* WebAssets.swift */,
-				7E000000000000000000004C /* WebAssets+BridgeFacade.swift */,
+				7E000000000000000000004C /* bridge-facade.js */,
 				7E000000000000000000004D /* WebAssets+IndexHTML.swift */,
 				7E0000000000000000000028 /* Localization.swift */,
 				7E0000000000000000000029 /* ServerNamespace.swift */,
@@ -219,20 +239,30 @@
 				7E0000000000000000000048 /* ContentAPI.swift */,
 				7E0000000000000000000049 /* Reachability.swift */,
 				7E000000000000000000004A /* SyncPreferences.swift */,
+				7E0000000000000000000240 /* HTMLText.swift */,
+				7E0000000000000000000250 /* TextRescue.swift */,
+				7E0000000000000000000242 /* InMemoryLocalStore.swift */,
+				7E0000000000000000000244 /* GRDBLocalStore+Schema.swift */,
+				7E0000000000000000000246 /* SerialGate.swift */,
+				7E0000000000000000000248 /* ResumeOnce.swift */,
+				7E000000000000000000024A /* SyncEngine+Failures.swift */,
+				7E000000000000000000024C /* PagesAPI.swift */,
+				7E000000000000000000024E /* DayKey.swift */,
 				7E0000000000000000000230 /* SyncCadence.swift */,
 				7E0000000000000000000060 /* WritingTimeTracker.swift */,
 				7E0000000000000000000061 /* LibraryStore.swift */,
 				7E0000000000000000000063 /* PagePickerModel.swift */,
 				7E0000000000000000000211 /* Shortcuts.swift */,
 				7E0000000000000000000213 /* ServerScopedKeys.swift */,
-				7E000000000000000000022D /* WebAssets+GlueSynonyms.swift */,
-				7E000000000000000000022B /* WebAssets+GlueMount.swift */,
-				7E0000000000000000000229 /* WebAssets+GlueStats.swift */,
-				7E0000000000000000000227 /* WebAssets+GlueTypography.swift */,
-				7E0000000000000000000225 /* WebAssets+GlueEvents.swift */,
-				7E0000000000000000000223 /* WebAssets+GlueHistory.swift */,
-				7E0000000000000000000221 /* WebAssets+GlueCaret.swift */,
-				7E000000000000000000021F /* WebAssets+GlueSpellcheck.swift */,
+				7E000000000000000000022D /* glue-synonyms.js */,
+				7E00000000000000000002F0 /* boot.css */,
+				7E000000000000000000022B /* glue-mount.js */,
+				7E0000000000000000000229 /* glue-stats.js */,
+				7E0000000000000000000227 /* glue-typography.js */,
+				7E0000000000000000000225 /* glue-events.js */,
+				7E0000000000000000000223 /* glue-history.js */,
+				7E0000000000000000000221 /* glue-caret.js */,
+				7E000000000000000000021F /* glue-spellcheck.js */,
 				7E0000000000000000000219 /* ServerSeededChoice.swift */,
 				7E0000000000000000000217 /* JobPolling.swift */,
 				7E0000000000000000000215 /* AppLog.swift */,
@@ -402,6 +432,16 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				7E000000000000000000005C /* bridge-facade.js in Resources */,
+				7E000000000000000000022C /* glue-synonyms.js in Resources */,
+				7E000000000000000000022A /* glue-mount.js in Resources */,
+				7E0000000000000000000228 /* glue-stats.js in Resources */,
+				7E0000000000000000000226 /* glue-typography.js in Resources */,
+				7E0000000000000000000224 /* glue-events.js in Resources */,
+				7E0000000000000000000222 /* glue-history.js in Resources */,
+				7E0000000000000000000220 /* glue-caret.js in Resources */,
+				7E000000000000000000021E /* glue-spellcheck.js in Resources */,
+				7E00000000000000000002F1 /* boot.css in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -438,14 +478,6 @@
 				7E0000000000000000000073 /* PagePickerModel.swift in Sources */,
 				7E0000000000000000000210 /* Shortcuts.swift in Sources */,
 				7E0000000000000000000212 /* ServerScopedKeys.swift in Sources */,
-				7E000000000000000000022C /* WebAssets+GlueSynonyms.swift in Sources */,
-				7E000000000000000000022A /* WebAssets+GlueMount.swift in Sources */,
-				7E0000000000000000000228 /* WebAssets+GlueStats.swift in Sources */,
-				7E0000000000000000000226 /* WebAssets+GlueTypography.swift in Sources */,
-				7E0000000000000000000224 /* WebAssets+GlueEvents.swift in Sources */,
-				7E0000000000000000000222 /* WebAssets+GlueHistory.swift in Sources */,
-				7E0000000000000000000220 /* WebAssets+GlueCaret.swift in Sources */,
-				7E000000000000000000021E /* WebAssets+GlueSpellcheck.swift in Sources */,
 				7E0000000000000000000218 /* ServerSeededChoice.swift in Sources */,
 				7E0000000000000000000216 /* JobPolling.swift in Sources */,
 				7E0000000000000000000214 /* AppLog.swift in Sources */,
@@ -458,7 +490,6 @@
 				7E0000000000000000000015 /* MiniZip.swift in Sources */,
 				7E0000000000000000000016 /* SyncState.swift in Sources */,
 				7E0000000000000000000017 /* WebAssets.swift in Sources */,
-				7E000000000000000000005C /* WebAssets+BridgeFacade.swift in Sources */,
 				7E000000000000000000005D /* WebAssets+IndexHTML.swift in Sources */,
 				7E0000000000000000000018 /* Localization.swift in Sources */,
 				7E0000000000000000000019 /* ServerNamespace.swift in Sources */,
@@ -481,6 +512,15 @@
 				7E0000000000000000000058 /* ContentAPI.swift in Sources */,
 				7E0000000000000000000059 /* Reachability.swift in Sources */,
 				7E000000000000000000005A /* SyncPreferences.swift in Sources */,
+				7E0000000000000000000241 /* HTMLText.swift in Sources */,
+				7E0000000000000000000251 /* TextRescue.swift in Sources */,
+				7E0000000000000000000243 /* InMemoryLocalStore.swift in Sources */,
+				7E0000000000000000000245 /* GRDBLocalStore+Schema.swift in Sources */,
+				7E0000000000000000000247 /* SerialGate.swift in Sources */,
+				7E0000000000000000000249 /* ResumeOnce.swift in Sources */,
+				7E000000000000000000024B /* SyncEngine+Failures.swift in Sources */,
+				7E000000000000000000024D /* PagesAPI.swift in Sources */,
+				7E000000000000000000024F /* DayKey.swift in Sources */,
 				7E0000000000000000000231 /* SyncCadence.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -660,7 +700,7 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 			};
 			name = Debug;
 		};
@@ -700,7 +740,7 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 			};
 			name = Release;
 		};
@@ -770,7 +810,7 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 			};
 			name = Debug;
 		};
@@ -808,7 +848,7 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 			};
 			name = Release;
 		};

@@ -15,7 +15,7 @@
 
 import os
 
-enum AppLog {
+nonisolated enum AppLog {
     /// Muss zur Bundle-ID passen, damit `log stream --subsystem …` greift.
     static let subsystem = "ch.schreibwerkstatt.focuseditor"
 

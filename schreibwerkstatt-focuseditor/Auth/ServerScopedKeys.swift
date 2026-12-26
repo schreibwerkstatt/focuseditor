@@ -36,6 +36,8 @@ enum ServerScopedKey: String, CaseIterable {
     case writingTimePending = "writingtime.pending"
     /// Heute bereits gemeldete Schreibzeit je Buch (`[bookId: seconds]`).
     case writingTimeToday = "writingtime.today"
+    /// Tages-Baseline der Wortzahl je Seite (`WritingStatsStore`).
+    case writingDailyBaseline = "writing.dailyBaseline"
 
     /// Der Schlüssel im Namespace eines Servers. Ohne Argument der aktuelle —
     /// `slug` ist nur dort explizit, wo ein anderer Server gemeint sein kann

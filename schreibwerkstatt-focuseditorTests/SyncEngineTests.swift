@@ -99,112 +99,6 @@ final class StubRouter: @unchecked Sendable {
 // MARK: - In-Memory-Fakes
 
 @MainActor
-final class FakeStore: LocalStore {
-    var pages: [String: StoredPage] = [:]
-    var outbox: [String: OutboxEntry] = [:]
-    /// Merge-Ancestor je Seite (früher `SyncState.serverBaseHtml`).
-    var ancestors: [String: String] = [:]
-    private var clock: Double = 1000
-    private func tick() -> Double { clock += 1; return clock }
-
-    /// Test-Helfer: einen sauberen Server-Stand setzen (kein Outbox-Eintrag).
-    func seedServerPage(id: String, html: String, bookId: Int?, updatedAt: Double) {
-        pages[id] = StoredPage(id: id, html: html, title: PageTitle.derive(from: html),
-                               pageName: nil, bookId: bookId, chapterId: nil,
-                               updatedAt: updatedAt, baseUpdatedAt: updatedAt)
-    }
-
-    func page(id: String) async throws -> StoredPage? { pages[id] }
-
-    func list(bookId: Int?) async throws -> [PageSummary] {
-        pages.values
-            .filter { bookId == nil || $0.bookId == bookId }
-            .map { PageSummary(id: $0.id, title: $0.title, pageName: $0.pageName,
-                               bookId: $0.bookId, chapterId: $0.chapterId, updatedAt: $0.updatedAt) }
-            .sorted { $0.updatedAt > $1.updatedAt }
-    }
-
-    func searchContent(query: String, bookId: Int?) async throws -> [String] { [] }
-
-    func pageStats(bookId: Int?) async throws -> [String: PageStats] {
-        var out: [String: PageStats] = [:]
-        for page in pages.values where bookId == nil || page.bookId == bookId {
-            out[page.id] = PageMetrics.counts(html: page.html)
-        }
-        return out
-    }
-
-    func save(id: String, html: String, baseUpdatedAt: Double?) async throws -> StoredPage {
-        if let existing = pages[id], existing.html == html { return existing }
-        let now = tick()
-        let page = StoredPage(id: id, html: html, title: PageTitle.derive(from: html),
-                              pageName: pages[id]?.pageName, bookId: pages[id]?.bookId,
-                              chapterId: pages[id]?.chapterId, updatedAt: now,
-                              baseUpdatedAt: baseUpdatedAt ?? pages[id]?.baseUpdatedAt)
-        pages[id] = page
-        outbox[id] = .queued(pageId: id, html: html, baseUpdatedAt: page.baseUpdatedAt, queuedAt: now,
-                             replacing: outbox[id])
-        return page
-    }
-
-    func pendingOutbox() async throws -> [OutboxEntry] {
-        outbox.values.sorted { $0.queuedAt < $1.queuedAt }
-    }
-
-    @discardableResult
-    func markPushed(id: String, queuedAt: Double, serverUpdatedAtMillis: Double) async throws -> Bool {
-        guard let e = outbox[id], e.queuedAt == queuedAt else { return false }
-        outbox[id] = nil
-        pages[id]?.baseUpdatedAt = serverUpdatedAtMillis
-        return true
-    }
-
-    func markSaveIdSent(pageId: String, queuedAt: Double) async throws -> OutboxEntry? {
-        guard let e = outbox[pageId], e.queuedAt == queuedAt else { return nil }
-        outbox[pageId] = e.markingSent()
-        return outbox[pageId]
-    }
-
-    func forgetSaveIds(_ ids: [String], pageId: String) async throws {
-        outbox[pageId] = outbox[pageId]?.forgetting(ids)
-    }
-
-    func applyServerPage(id: String, html: String, pageName: String?, bookId: Int?,
-                         chapterId: Int?, serverUpdatedAtMillis: Double) async throws {
-        pages[id] = StoredPage(id: id, html: html, title: PageTitle.derive(from: html),
-                               pageName: pageName ?? pages[id]?.pageName,
-                               bookId: bookId ?? pages[id]?.bookId,
-                               chapterId: chapterId ?? pages[id]?.chapterId,
-                               updatedAt: serverUpdatedAtMillis, baseUpdatedAt: serverUpdatedAtMillis)
-    }
-
-    @discardableResult
-    func applyServerPageIfClean(id: String, html: String, pageName: String?, bookId: Int?,
-                                chapterId: Int?, serverUpdatedAtMillis: Double) async throws -> Bool {
-        if outbox[id] != nil { return false }
-        try await applyServerPage(id: id, html: html, pageName: pageName, bookId: bookId,
-                                  chapterId: chapterId, serverUpdatedAtMillis: serverUpdatedAtMillis)
-        return true
-    }
-
-    func serverBaseHtml(id: String) async throws -> String? { ancestors[id] }
-
-    func setServerBaseHtml(_ html: String?, id: String) async throws {
-        // Wie die echten Stores: der Ancestor hängt an der gespiegelten Seite.
-        guard pages[id] != nil else { return }
-        ancestors[id] = html
-    }
-
-    func deletePage(id: String) async throws { pages[id] = nil; outbox[id] = nil; ancestors[id] = nil }
-    func pageIdsWithoutBook() async throws -> [String] { pages.values.filter { $0.bookId == nil }.map(\.id) }
-    func assignBook(pageId: String, bookId: Int, chapterId: Int?) async throws {
-        guard var p = pages[pageId] else { return }
-        p.bookId = bookId; if let chapterId { p.chapterId = chapterId }; pages[pageId] = p
-    }
-    func switchToCurrentServer() async throws {}
-}
-
-@MainActor
 final class FakeEditor: EditorCoordinating {
     var openPageId: String?
     var dirtyPages: Set<String> = []
@@ -251,7 +145,16 @@ final class SyncEngineTests: XCTestCase {
             at: AppSupport.serverDir().appendingPathComponent("syncstate.json"))
     }
 
+    private var engines: [SyncEngine] = []
+
     override func tearDown() {
+        // Snapshot-Writes laufen asynchron: abwarten und danach löschen, sonst
+        // landet der Zustand dieses Tests NACH dem `setUp` des nächsten auf der
+        // Platte und dessen Engine erbt Konflikte und Basen.
+        engines.forEach { $0.stateStore.flushForTesting() }
+        engines = []
+        try? FileManager.default.removeItem(
+            at: AppSupport.serverDir().appendingPathComponent("syncstate.json"))
         MockURLProtocol.handler = nil
         super.tearDown()
     }
@@ -262,6 +165,7 @@ final class SyncEngineTests: XCTestCase {
         let api = APIClient(tokenProvider: { "swd_test" }, session: URLSession(configuration: cfg))
         let engine = SyncEngine(api: api, content: ContentAPI(api: api), store: store,
                                 reachability: nil, shouldSync: { true })
+        engines.append(engine)
         engine.editor = editor
         // Sync-Zustand frisch (setUp löscht die Datei, aber der Store lädt im init).
         engine.stateStore.mutate { $0 = SyncState() }
@@ -275,8 +179,10 @@ final class SyncEngineTests: XCTestCase {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [MockURLProtocol.self]
         let api = APIClient(tokenProvider: { "swd_test" }, session: URLSession(configuration: cfg))
-        return SyncEngine(api: api, content: ContentAPI(api: api), store: store,
-                          reachability: nil, shouldSync: { true })
+        let engine = SyncEngine(api: api, content: ContentAPI(api: api), store: store,
+                                reachability: nil, shouldSync: { true })
+        engines.append(engine)
+        return engine
     }
 
     private func push(_ status: Int, _ json: String) -> Stub { Stub(status: status, json: json) }
@@ -287,7 +193,7 @@ final class SyncEngineTests: XCTestCase {
         let store = FakeStore()
         _ = try await store.save(id: "5", html: "<p>local</p>", baseUpdatedAt: nil)
         let engine = makeEngine(store: store)
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         router.on("PUT", "/content/pages/5",
                                   [push(200, #"{"id":5,"updated_at":"\#(newer)"}"#)])
 
@@ -295,7 +201,7 @@ final class SyncEngineTests: XCTestCase {
 
         let pending = try await store.pendingOutbox()
         XCTAssertTrue(pending.isEmpty, "Outbox sollte nach 200 geleert sein")
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["5"], newer, "Basis auf Server-ISO vorgerückt")
+        XCTAssertEqual(store.isos["5"], newer, "Basis auf Server-ISO vorgerückt")
         let ancestor = try await store.serverBaseHtml(id: "5")
         XCTAssertEqual(ancestor, "<p>local</p>", "Merge-Ancestor = gepushtes HTML (jetzt im Store, nicht im SyncState)")
         XCTAssertTrue(engine.conflicts.isEmpty)
@@ -329,13 +235,13 @@ final class SyncEngineTests: XCTestCase {
         let store = FakeStore()
         _ = try await store.save(id: "5", html: "<p>local</p>", baseUpdatedAt: nil)
         let engine = makeEngine(store: store)
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         router.on("PUT", "/content/pages/5",
                                   [push(404, #"{"error_code":"PAGE_NOT_FOUND"}"#)])
 
         try await engine.pushOutbox()
 
-        XCTAssertNil(engine.stateStore.state.serverBaseISO["5"], "404 verwirft die Basis")
+        XCTAssertNil(store.isos["5"], "404 verwirft die Basis")
         XCTAssertEqual(engine.conflicts.map(\.pageId), ["5"])
     }
 
@@ -343,7 +249,7 @@ final class SyncEngineTests: XCTestCase {
         let store = FakeStore()
         _ = try await store.save(id: "5", html: "<p>local</p>", baseUpdatedAt: nil)
         let engine = makeEngine(store: store)   // kein Editor → nicht auto-mergebar
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         router.on("PUT", "/content/pages/5", [push(409,
             #"{"error_code":"PAGE_CONFLICT","server_updated_at":"\#(newer)","server_editor_name":"Bob"}"#)])
 
@@ -360,7 +266,7 @@ final class SyncEngineTests: XCTestCase {
         let editor = FakeEditor()
         editor.mergeResult = MergeOutcome(merged: "<p>merged</p>", conflictCount: 0)
         let engine = makeEngine(store: store, editor: editor)
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         store.ancestors["5"] = "<p>ancestor</p>"
         let merged = "2026-01-03T00:00:00.000Z"
         router.on("PUT", "/content/pages/5", [
@@ -375,8 +281,110 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertTrue(engine.conflicts.isEmpty, "Kollisionsfreier Auto-Merge → kein sichtbarer Konflikt")
         let pending = try await store.pendingOutbox()
         XCTAssertTrue(pending.isEmpty, "gemergter Stand wurde gepusht + quittiert")
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["5"], merged, "Basis = ISO des Merge-Pushes")
+        XCTAssertEqual(store.isos["5"], merged, "Basis = ISO des Merge-Pushes")
         XCTAssertEqual(store.pages["5"]?.html, "<p>merged</p>", "lokaler Stand = Merge-Ergebnis")
+    }
+
+    /// Lehnt der Editor den Reload nach dem Auto-Merge ab (inzwischen getippt),
+    /// schreibt er `entry.html` fort → das ist der Ancestor des nächsten Merges.
+    /// Mit dem älteren meldete der einen Konflikt gegen den eigenen Text.
+    func testDeclinedReloadAfterAutoMergeMakesPushedStateTheAncestor() async throws {
+        let store = FakeStore()
+        _ = try await store.save(id: "5", html: "<p>entry</p>", baseUpdatedAt: nil)
+        let editor = FakeEditor()
+        editor.openPageId = "5"
+        editor.declineReload = true
+        editor.mergeResult = MergeOutcome(merged: "<p>merged</p>", conflictCount: 0)
+        let engine = makeEngine(store: store, editor: editor)
+        store.isos["5"] = base
+        store.ancestors["5"] = "<p>old</p>"
+        router.on("PUT", "/content/pages/5", [
+            push(409, #"{"error_code":"PAGE_CONFLICT","server_updated_at":"\#(newer)"}"#),
+            push(200, #"{"id":5,"updated_at":"2026-01-03T00:00:00.000Z"}"#),
+        ])
+        router.on("GET", "/content/pages/5",
+                  [push(200, #"{"id":5,"updated_at":"\#(newer)","html":"<p>server</p>"}"#)])
+
+        try await engine.pushOutbox()
+
+        XCTAssertEqual(store.ancestors["5"], "<p>entry</p>")
+        XCTAssertEqual(store.isos["5"], base, "ISO bleibt alt → nächster Push merged")
+    }
+
+    // MARK: Lektorats-Sperre (423)
+
+    /// Die Sperre läuft laut Server noch eine Stunde — nachgesehen wird trotzdem
+    /// nach spätestens zwei Minuten, und ⌘S versucht es sofort.
+    func testLockWaitIsCappedAndManualSyncRetriesAtOnce() async throws {
+        let store = FakeStore()
+        _ = try await store.save(id: "5", html: "<p>local</p>", baseUpdatedAt: nil)
+        let engine = makeEngine(store: store)
+        store.isos["5"] = base
+        seedBook(engine, ids: [1])
+        router.on("GET", "/content/books/1/sync", [push(200, #"""
+            {"now":"\#(newer)","has_more":false,"cursor":{"since":null,"since_id":0},"pages":[]}
+            """#)])
+        let expires = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        router.on("PUT", "/content/pages/5", [
+            push(423, #"{"error_code":"PAGE_LOCKED","expires_at":"\#(expires)"}"#),
+            push(200, #"{"id":5,"updated_at":"\#(newer)"}"#),
+        ])
+
+        try await engine.pushOutbox()
+        let until = try XCTUnwrap(engine.lockedUntil["5"])
+        XCTAssertLessThanOrEqual(until.timeIntervalSinceNow, engine.lockRecheck)
+        try await engine.pushOutbox()
+        XCTAssertEqual(router.sentBodies("PUT", "/content/pages/5").count, 1, "Auto-Tick wartet")
+
+        await engine.syncNow(manual: true)
+
+        let pending = try await store.pendingOutbox()
+        XCTAssertTrue(pending.isEmpty, "⌘S übergeht die Wartezeit")
+    }
+
+    /// Doppelte Block-IDs verlöre der Server-Merge still → Konflikt statt `base_html`.
+    func testServerMergeIsNotUsedWithDuplicateBlockIds() async throws {
+        let store = FakeStore()
+        _ = try await store.save(id: "5", html: #"<p data-bid="a">1</p><p data-bid="a">2</p>"#, baseUpdatedAt: nil)
+        let engine = makeEngine(store: store)   // kein Editor
+        store.isos["5"] = base
+        store.ancestors["5"] = #"<p data-bid="a">1</p>"#
+        router.on("PUT", "/content/pages/5",
+                  [push(409, #"{"error_code":"PAGE_CONFLICT","server_updated_at":"\#(newer)"}"#)])
+        router.on("GET", "/content/pages/5",
+                  [push(200, #"{"id":5,"updated_at":"\#(newer)","html":"<p>server</p>"}"#)])
+
+        try await engine.pushOutbox()
+
+        XCTAssertEqual(router.sentBodies("PUT", "/content/pages/5").count, 1, "kein Push mit base_html")
+        XCTAssertEqual(engine.conflicts.map(\.pageId), ["5"])
+        let pending = try await store.pendingOutbox()
+        XCTAssertEqual(pending.count, 1, "der lokale Text bleibt in der Outbox")
+    }
+
+    /// Ab api 19 macht der Server doppelte Block-IDs selbst eindeutig → er darf mergen.
+    func testServerMergeHandlesDuplicateBlockIdsFromApi19() async throws {
+        for (api, pushes) in [(18, 1), (19, 2)] {
+            router = StubRouter()
+            router.install()
+            let store = FakeStore()
+            _ = try await store.save(id: "5", html: #"<p data-bid="a">1</p><p data-bid="a">2</p>"#, baseUpdatedAt: nil)
+            let engine = makeEngine(store: store)
+            store.isos["5"] = base
+            store.ancestors["5"] = #"<p data-bid="a">1</p>"#
+            router.on("GET", "/config", [push(200, #"{"clientContract":{"api":\#(api),"editorApi":1}}"#)])
+            router.on("PUT", "/content/pages/5", [
+                push(409, #"{"error_code":"PAGE_CONFLICT","server_updated_at":"\#(newer)"}"#),
+                push(200, #"{"id":5,"updated_at":"\#(newer)","html":"<p>merged</p>","merged":true}"#),
+            ])
+            router.on("GET", "/content/pages/5",
+                      [push(200, #"{"id":5,"updated_at":"\#(newer)","html":"<p>server</p>"}"#)])
+
+            try await engine.pushOutbox()
+
+            XCTAssertEqual(router.sentBodies("PUT", "/content/pages/5").count, pushes, "api \(api)")
+            XCTAssertEqual(engine.conflicts.isEmpty, pushes == 2, "api \(api)")
+        }
     }
 
     /// Ohne WebView-Merge (kein Editor), aber mit Ancestor mergt der Server:
@@ -386,7 +394,7 @@ final class SyncEngineTests: XCTestCase {
         let store = FakeStore()
         _ = try await store.save(id: "5", html: "<p>local</p>", baseUpdatedAt: nil)
         let engine = makeEngine(store: store)   // kein Editor
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         store.ancestors["5"] = "<p>ancestor</p>"
         let merged = "2026-01-03T00:00:00.000Z"
         router.on("PUT", "/content/pages/5", [
@@ -410,7 +418,7 @@ final class SyncEngineTests: XCTestCase {
         let pending = try await store.pendingOutbox()
         XCTAssertTrue(pending.isEmpty)
         XCTAssertEqual(store.pages["5"]?.html, "<p>server-merged</p>", "lokaler Stand = Server-Merge")
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["5"], merged)
+        XCTAssertEqual(store.isos["5"], merged)
     }
 
     /// Findet der Server-Merge eine echte Block-Kollision (409), bleibt es beim
@@ -419,7 +427,7 @@ final class SyncEngineTests: XCTestCase {
         let store = FakeStore()
         _ = try await store.save(id: "5", html: "<p>local</p>", baseUpdatedAt: nil)
         let engine = makeEngine(store: store)
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         store.ancestors["5"] = "<p>ancestor</p>"
         router.on("PUT", "/content/pages/5", [
             push(409, #"{"error_code":"PAGE_CONFLICT","server_updated_at":"\#(newer)"}"#),
@@ -441,7 +449,7 @@ final class SyncEngineTests: XCTestCase {
         let store = FakeStore()
         _ = try await store.save(id: "5", html: "<p>local</p>", baseUpdatedAt: nil)
         let engine = makeEngine(store: store)
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         store.ancestors["5"] = "<p>ancestor</p>"
         router.on("PUT", "/content/pages/5", [
             push(409, #"{"error_code":"PAGE_CONFLICT","server_updated_at":"\#(newer)"}"#),
@@ -464,7 +472,7 @@ final class SyncEngineTests: XCTestCase {
         let editor = FakeEditor()
         editor.mergeResult = MergeOutcome(merged: "<p>x</p>", conflictCount: 2)   // echte Kollision
         let engine = makeEngine(store: store, editor: editor)
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         router.on("PUT", "/content/pages/5",
                                   [push(409, #"{"error_code":"PAGE_CONFLICT","server_updated_at":"\#(newer)"}"#)])
         router.on("GET", "/content/pages/5",
@@ -492,7 +500,7 @@ final class SyncEngineTests: XCTestCase {
 
         XCTAssertEqual(store.pages["7"]?.html, "<p>server7</p>", "Server-Seite übernommen")
         XCTAssertEqual(store.pages["7"]?.bookId, 1, "Buch-Zuordnung aus dem Pull")
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["7"], newer)
+        XCTAssertEqual(store.isos["7"], newer)
         XCTAssertEqual(engine.stateStore.state.cursors[1], SyncCursorDTO(since: newer, since_id: 7))
     }
 
@@ -501,7 +509,7 @@ final class SyncEngineTests: XCTestCase {
         let engine = makeEngine(store: store)
         seedBook(engine, ids: [1])
         // Basis steht bereits auf genau diesem Server-Stempel → Echo, nicht anwenden.
-        engine.stateStore.mutate { $0.serverBaseISO["7"] = newer }
+        store.isos["7"] = newer
         router.on("GET", "/content/books/1/sync", [push(200, #"""
             {"now":"\#(newer)","has_more":false,"cursor":{"since":"\#(newer)","since_id":7},
              "pages":[{"page_id":7,"page_name":"P7","chapter_id":null,"updated_at":"\#(newer)","html":"<p>echo</p>"}]}
@@ -526,7 +534,52 @@ final class SyncEngineTests: XCTestCase {
         try await engine.pullDeltas()
 
         XCTAssertEqual(store.pages["7"]?.html, "<p>local-unpushed</p>", "ungepushte lokale Änderung bleibt unangetastet")
-        XCTAssertNil(engine.stateStore.state.serverBaseISO["7"], "Basis NICHT vorgerückt (Push löst per 409)")
+        XCTAssertNil(store.isos["7"], "Basis NICHT vorgerückt (Push löst per 409)")
+    }
+
+    /// Der Cursor steht nach dem Überspringen schon hinter der Seite. Ist die
+    /// lokale Änderung gepusht, muss der übersprungene Stand trotzdem kommen.
+    func testSkippedServerStateIsCaughtUpOnceClean() async throws {
+        let store = FakeStore()
+        _ = try await store.save(id: "7", html: "<p>local</p>", baseUpdatedAt: nil)
+        let engine = makeEngine(store: store)
+        seedBook(engine, ids: [1])
+        router.on("GET", "/content/books/1/sync", [push(200, #"""
+            {"now":"\#(newer)","has_more":false,"cursor":{"since":"\#(newer)","since_id":7},
+             "pages":[{"page_id":7,"page_name":"P7","chapter_id":null,"updated_at":"\#(newer)","html":"<p>server</p>"}]}
+            """#)])
+        router.on("GET", "/content/pages/7",
+                  [push(200, #"{"id":7,"name":"P7","updated_at":"\#(newer)","html":"<p>server</p>"}"#)])
+
+        try await engine.pullDeltas()
+        XCTAssertEqual(engine.missedPages, ["7"])
+        try await engine.catchUpMissedPages()
+        XCTAssertEqual(store.pages["7"]?.html, "<p>local</p>", "mit offener Outbox bleibt der lokale Text")
+
+        store.outbox["7"] = nil
+        try await engine.catchUpMissedPages()
+        XCTAssertEqual(store.pages["7"]?.html, "<p>server</p>")
+        XCTAssertTrue(engine.missedPages.isEmpty)
+    }
+
+    /// Basen aus dem alten Sync-Zustand ziehen einmal in den Spiegel um; ein dort
+    /// schon neuerer Wert bleibt.
+    func testLegacyBasesMoveIntoTheStoreOnce() async throws {
+        let store = FakeStore()
+        for id in ["5", "6"] { store.seedServerPage(id: id, html: "<p>x</p>", bookId: 1, updatedAt: 1) }
+        store.isos["6"] = newer
+        let engine = makeEngine(store: store)
+        engine.stateStore.mutate {
+            $0.legacyBaseISO = ["5": self.base, "6": self.base]
+            $0.legacyServerBaseHtml = ["5": "<p>alt</p>"]
+        }
+
+        try await engine.migrateLegacyBases()
+
+        XCTAssertEqual(store.isos, ["5": base, "6": newer])
+        XCTAssertEqual(store.ancestors["5"], "<p>alt</p>")
+        XCTAssertTrue(engine.stateStore.state.legacyBaseISO.isEmpty)
+        XCTAssertTrue(engine.stateStore.state.legacyServerBaseHtml.isEmpty)
     }
 
     func testPullPagesThroughCursorUntilExhausted() async throws {
@@ -550,6 +603,42 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(store.pages["7"]?.html, "<p>s7</p>")
         XCTAssertEqual(store.pages["8"]?.html, "<p>s8</p>", "zweite Seite kam über das Paging")
         XCTAssertEqual(engine.stateStore.state.cursors[1], SyncCursorDTO(since: newer, since_id: 8))
+    }
+
+    // MARK: Löschungen aus `/sync` (`deleted[]`)
+
+    /// Gemeldete Löschungen greifen sofort — ausser bei offener Outbox, offener
+    /// Seite, anderem Buch oder jüngerem lokalem Server-Stand.
+    func testPullAppliesReportedDeletionsWithGuards() async throws {
+        let store = FakeStore()
+        for id in ["20", "21", "22"] {
+            store.seedServerPage(id: id, html: "<p>\(id)</p>", bookId: 1, updatedAt: 1)
+        }
+        store.seedServerPage(id: "23", html: "<p>23</p>", bookId: 2, updatedAt: 1)
+        store.seedServerPage(id: "24", html: "<p>24</p>", bookId: 1,
+                             updatedAt: ISOTime.millis("2026-02-01T00:00:00.000Z")!)
+        _ = try await store.save(id: "21", html: "<p>lokal</p>", baseUpdatedAt: nil)
+        let editor = FakeEditor()
+        editor.openPageId = "22"
+        let engine = makeEngine(store: store, editor: editor)
+        store.isos["20"] = base
+        seedBook(engine, ids: [1])
+        let deleted = [20, 21, 22, 23, 24, 99]
+            .map { #"{"page_id":\#($0),"page_name":"x","deleted_at":"\#(newer)"}"# }.joined(separator: ",")
+        router.on("GET", "/content/books/1/sync", [push(200, #"""
+            {"now":"\#(newer)","has_more":false,"deleted_has_more":false,"pages":[],
+             "cursor":{"since":"\#(base)","since_id":1},"deleted":[\#(deleted)]}
+            """#)])
+
+        try await engine.pullDeltas()
+        try await engine.pullDeltas()   // der Server wiederholt die Liste → idempotent
+
+        XCTAssertNil(store.pages["20"], "sauber → entfernt")
+        XCTAssertNil(store.isos["20"])
+        XCTAssertNotNil(store.pages["21"], "ungepushte Änderung bleibt")
+        XCTAssertNotNil(store.pages["22"], "im Editor offen bleibt")
+        XCTAssertNotNil(store.pages["23"], "liegt lokal in einem anderen Buch")
+        XCTAssertNotNil(store.pages["24"], "jünger als die Löschung")
     }
 
     // MARK: Delete-Reconcile
@@ -609,7 +698,7 @@ final class SyncEngineTests: XCTestCase {
         let store = FakeStore()
         _ = try await store.save(id: "5", html: "<p>local</p>", baseUpdatedAt: nil)
         let engine = makeEngine(store: store)   // kein Editor → 409 wird sichtbarer Konflikt
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         router.on("PUT", "/content/pages/5", [push(409,
             #"{"error_code":"PAGE_CONFLICT","server_updated_at":"\#(newer)","server_editor_name":"Bob"}"#)])
 
@@ -629,7 +718,7 @@ final class SyncEngineTests: XCTestCase {
         let store = FakeStore()
         _ = try await store.save(id: "5", html: "<p>local</p>", baseUpdatedAt: nil)
         let engine = makeEngine(store: store)
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         router.on("PUT", "/content/pages/5",
                   [push(409, #"{"error_code":"PAGE_CONFLICT","server_updated_at":"\#(newer)"}"#)])
         try await engine.pushOutbox()
@@ -653,7 +742,7 @@ final class SyncEngineTests: XCTestCase {
         // Während der Merge rechnet, tippt + speichert der Nutzer erneut.
         editor.onMerge = { _ = try? await store.save(id: "5", html: "<p>local-2</p>", baseUpdatedAt: nil) }
         let engine = makeEngine(store: store, editor: editor)
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         store.ancestors["5"] = "<p>anc</p>"
         let merged = "2026-01-03T00:00:00.000Z"
         router.on("PUT", "/content/pages/5", [
@@ -668,7 +757,7 @@ final class SyncEngineTests: XCTestCase {
         let pending = try await store.pendingOutbox()
         XCTAssertEqual(pending.map(\.pageId), ["5"], "der während des Merges gespeicherte Stand bleibt in der Outbox")
         XCTAssertEqual(pending.first?.html, "<p>local-2</p>", "der jüngste lokale Tippstand überlebt")
-        XCTAssertNotEqual(engine.stateStore.state.serverBaseISO["5"], merged,
+        XCTAssertNotEqual(store.isos["5"], merged,
                           "Basis NICHT auf den Merge-Stand vorgerückt (Save kam dazwischen)")
     }
 
@@ -680,7 +769,7 @@ final class SyncEngineTests: XCTestCase {
         _ = try await store.save(id: "5", html: "<p>a</p>", baseUpdatedAt: nil)
         _ = try await store.save(id: "6", html: "<p>b</p>", baseUpdatedAt: nil)
         let engine = makeEngine(store: store)
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base; $0.serverBaseISO["6"] = base }
+        store.isos["5"] = base; store.isos["6"] = base
         router.on("PUT", "/content/pages/5", [push(200, #"{"id":5,"updated_at":"\#(newer)"}"#)])
         router.on("PUT", "/content/pages/6", [push(401, #"{"error_code":"UNAUTHORIZED"}"#)])
 
@@ -691,7 +780,7 @@ final class SyncEngineTests: XCTestCase {
 
         let pending = try await store.pendingOutbox()
         XCTAssertEqual(pending.map(\.pageId), ["6"], "Seite 5 gepusht; Seite 6 unangetastet in der Outbox")
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["5"], newer, "Basis von 5 vorgerückt")
+        XCTAssertEqual(store.isos["5"], newer, "Basis von 5 vorgerückt")
     }
 
     /// Meldet der Server endlos `has_more=true` mit demselben Cursor (Server-Bug),
@@ -721,7 +810,7 @@ final class SyncEngineTests: XCTestCase {
         let store = FakeStore()
         _ = try await store.save(id: "5", html: "<p>local</p>", baseUpdatedAt: nil)
         let engine = makeEngine(store: store)
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = base }
+        store.isos["5"] = base
         router.on("PUT", "/content/pages/5", [push(200, #"{"id":5,"updated_at":"\#(newer)"}"#)])
         // pullDeltas: Buch-Liste ist leer → fetcht `/content/books`, empty-Stub.
         router.on("GET", "/content/books", [push(200, "[]")])
@@ -747,71 +836,10 @@ final class SyncEngineTests: XCTestCase {
         var fires = 0
         engine.onServerReached = { fires += 1 }
 
-        do { try await engine.syncNow(manual: true) } catch { /* erwartet */ }
+        await engine.syncNow(manual: true)
         XCTAssertEqual(fires, 0, "Server nicht erreicht → Hook nicht feuern")
         XCTAssertEqual(engine.status, .offline,
                        "Status = offline (reachability nie gestartet → isOnline=false)")
-    }
-
-    /// `setSyncBase` setzt die Basis nur, wenn noch keine existiert (idempotent).
-    /// Verhindert den Deadlock: Seite via `fetchAndMirror` im Store + Outbox-
-    /// Eintrag → Pull überspringt → Basis würde nie gesetzt → Push überspringt
-    /// ewig.
-    func testSetSyncBaseSetsBaseOnlyWhenMissing() async throws {
-        let store = FakeStore()
-        let engine = makeEngine(store: store)
-        let pageId = "123"
-        let serverUpdatedAt = "2026-08-25T12:00:00Z"
-        let html = "<p data-bid=\"b1\">Test</p>"
-
-        // Seite im Store anlegen (simuliert fetchAndMirror).
-        _ = try await store.save(id: pageId, html: html, baseUpdatedAt: nil)
-
-        // Noch keine Basis → setSyncBase muss sie setzen.
-        XCTAssertNil(engine.stateStore.state.serverBaseISO[pageId])
-        await engine.setSyncBase(pageId: pageId, serverUpdatedAt: serverUpdatedAt, html: html)
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO[pageId], serverUpdatedAt)
-        let ancestor = try await store.serverBaseHtml(id: pageId)
-        XCTAssertEqual(ancestor, html)
-
-        // Basis existiert bereits → setSyncBase darf sie NICHT überschreiben.
-        let differentUpdatedAt = "2026-08-25T13:00:00Z"
-        let differentHtml = "<p data-bid=\"b1\">Other</p>"
-        await engine.setSyncBase(pageId: pageId, serverUpdatedAt: differentUpdatedAt, html: differentHtml)
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO[pageId], serverUpdatedAt,
-                       "vorhandene Basis darf nicht überschrieben werden")
-        let ancestorAfter = try await store.serverBaseHtml(id: pageId)
-        XCTAssertEqual(ancestorAfter, html, "vorhandener Ancestor darf nicht überschrieben werden")
-    }
-
-    /// Deadlock-Fix: `setSyncBase` setzt die Basis auch, wenn ein Outbox-Eintrag
-    /// existiert (`applied == false` in `fetchAndMirror`). Das serverHtml wird
-    /// als Merge-Ancestor gesetzt (nicht das lokale HTML aus dem Store), weil
-    /// der 3-Wege-Merge den Server-Stand als Basis braucht.
-    func testSetSyncBaseWithOutboxEntry() async throws {
-        let store = FakeStore()
-        let engine = makeEngine(store: store)
-        let pageId = "456"
-        let serverUpdatedAt = "2026-08-25T12:00:00Z"
-        let localHtml = "<p data-bid=\"b1\">Lokal geändert</p>"
-        let serverHtml = "<p data-bid=\"b1\">Server-Stand</p>"
-
-        // Seite im Store + Outbox-Eintrag (simuliert `applied == false`).
-        _ = try await store.save(id: pageId, html: localHtml, baseUpdatedAt: nil)
-        let pending = try await store.pendingOutbox()
-        XCTAssertNotNil(pending.first { $0.pageId == pageId })
-
-        // Basis setzen mit dem SERVER-HTML (nicht dem lokalen).
-        await engine.setSyncBase(pageId: pageId, serverUpdatedAt: serverUpdatedAt, html: serverHtml)
-
-        // ISO-Basis gesetzt → Push kann arbeiten.
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO[pageId], serverUpdatedAt)
-        // Merge-Ancestor = Server-HTML (nicht das lokale HTML).
-        let ancestor = try await store.serverBaseHtml(id: pageId)
-        XCTAssertEqual(ancestor, serverHtml, "Merge-Ancestor muss der Server-Stand sein, nicht das lokale HTML")
-        // Lokaler Inhalt bleibt unangetastet (Datenverlust-Schutz).
-        let localPage = try await store.page(id: pageId)
-        XCTAssertEqual(localPage?.html, localHtml, "lokaler Inhalt darf nicht überschrieben werden")
     }
 
     /// `repairStalledSyncBases` repariert den Deadlock: Seite im Store + Outbox-
@@ -833,7 +861,7 @@ final class SyncEngineTests: XCTestCase {
 
         let engine = makeEngine(store: store)
         // KEINE serverBaseISO gesetzt → simuliert den Deadlock.
-        XCTAssertNil(engine.stateStore.state.serverBaseISO[pageId])
+        XCTAssertNil(store.isos[pageId])
 
         // Stub für GET /content/pages/:id — HTML-Anführungszeichen als \" im JSON.
         let escapedHtml = serverHtml.replacingOccurrences(of: "\"", with: "\\\"")
@@ -843,7 +871,7 @@ final class SyncEngineTests: XCTestCase {
         await engine.repairStalledSyncBases()
 
         // Basis muss gesetzt sein.
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO[pageId], serverUpdatedAt)
+        XCTAssertEqual(store.isos[pageId], serverUpdatedAt)
         let ancestor = try await store.serverBaseHtml(id: pageId)
         XCTAssertEqual(ancestor, serverHtml)
     }
@@ -863,7 +891,7 @@ final class SyncEngineTests: XCTestCase {
 
         await engine.repairStalledSyncBases()
 
-        XCTAssertNil(engine.stateStore.state.serverBaseISO["42"], "keine blinde Basis auf den bewegten Server-Stand")
+        XCTAssertNil(store.isos["42"], "keine blinde Basis auf den bewegten Server-Stand")
         XCTAssertEqual(engine.conflicts.map(\.pageId), ["42"], "ohne Editor → sichtbarer Konflikt statt Überschreiben")
         let pending = try await store.pendingOutbox()
         XCTAssertEqual(pending.map(\.pageId), ["42"], "lokaler Stand bleibt")
@@ -881,7 +909,7 @@ final class SyncEngineTests: XCTestCase {
         editor.openPageId = "7"
         editor.declineReload = true
         let engine = makeEngine(store: store, editor: editor)
-        engine.stateStore.mutate { $0.serverBaseISO["7"] = base }
+        store.isos["7"] = base
         seedBook(engine, ids: [1])
         router.on("GET", "/content/books/1/sync", [push(200, #"""
             {"now":"\#(newer)","has_more":false,"cursor":{"since":"\#(newer)","since_id":7},
@@ -890,7 +918,7 @@ final class SyncEngineTests: XCTestCase {
 
         try await engine.pullDeltas()
 
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["7"], base, "Basis zurückgedreht")
+        XCTAssertEqual(store.isos["7"], base, "Basis zurückgedreht")
         XCTAssertEqual(store.ancestors["7"], "<p>alt</p>", "Ancestor zurückgedreht")
         XCTAssertTrue(editor.reloaded.isEmpty)
     }
@@ -902,7 +930,7 @@ final class SyncEngineTests: XCTestCase {
         let editor = FakeEditor()
         editor.openPageId = "7"
         let engine = makeEngine(store: store, editor: editor)
-        engine.stateStore.mutate { $0.serverBaseISO["7"] = base }
+        store.isos["7"] = base
         seedBook(engine, ids: [1])
         router.on("GET", "/content/books/1/sync", [push(200, #"""
             {"now":"\#(newer)","has_more":false,"cursor":{"since":"\#(newer)","since_id":7},
@@ -911,7 +939,7 @@ final class SyncEngineTests: XCTestCase {
 
         try await engine.pullDeltas()
 
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["7"], newer)
+        XCTAssertEqual(store.isos["7"], newer)
         XCTAssertEqual(editor.reloaded.map(\.html), ["<p>neu</p>"])
     }
 
@@ -924,7 +952,7 @@ final class SyncEngineTests: XCTestCase {
         // Seite MIT Basis → darf nicht angerührt werden.
         let withBase = "100"
         _ = try await store.save(id: withBase, html: "<p>ok</p>", baseUpdatedAt: nil)
-        engine.stateStore.mutate { $0.serverBaseISO[withBase] = base }
+        store.isos[withBase] = base
         try await store.assignBook(pageId: withBase, bookId: 1, chapterId: nil)
 
         // Waise (kein Buch) → darf nicht angerührt werden.
@@ -939,9 +967,9 @@ final class SyncEngineTests: XCTestCase {
         await engine.repairStalledSyncBases()
 
         // Basis der ersten Seite unverändert.
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO[withBase], base)
+        XCTAssertEqual(store.isos[withBase], base)
         // Waise hat immer noch keine Basis.
-        XCTAssertNil(engine.stateStore.state.serverBaseISO[orphan])
+        XCTAssertNil(store.isos[orphan])
     }
 
     // MARK: Helfer

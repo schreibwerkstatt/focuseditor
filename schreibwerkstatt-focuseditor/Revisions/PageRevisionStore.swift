@@ -29,7 +29,7 @@
 //
 
 import Foundation
-import Combine
+import Observation
 import os
 
 // MARK: - Modelle
@@ -40,7 +40,7 @@ struct PageRevision: Identifiable, Decodable, Equatable {
     let page_id: Int
     let chars: Int?
     let words: Int?
-    /// Woher die Fassung stammt (`main`, `lektorat`, …) — nur zur Einordnung.
+    /// Woher die Fassung stammt (`main`, `merge`, …) — Anzeige: `originLabel`.
     let source: String?
     let user_email: String?
     /// Gerät/Client, das gespeichert hat (Server-Label).
@@ -65,6 +65,53 @@ struct PageRevision: Identifiable, Decodable, Equatable {
         guard let created_at else { return nil }
         return ISOTime.date(created_at)
     }
+
+    /// Entstand die Fassung durch einen besonderen Vorgang (Restore, Merge, …)
+    /// statt durch gewöhnliches Schreiben? Dann gehört die Herkunft immer in die
+    /// Zeile, sonst reicht das Gerät (`client`).
+    var hasSpecialOrigin: Bool {
+        switch source {
+        case "restore", "merge", "split", "offline", "review", "conflict",
+             "import", "chat-apply", "lektorat-apply": return true
+        default: return false
+        }
+    }
+
+    /// Beschriftung der Herkunft wie in der Web-App; unbekannte Werte roh (der
+    /// Server darf neue einführen), `nil` ohne Herkunft.
+    var originLabel: String? {
+        guard let source, !source.isEmpty else { return nil }
+        switch source {
+        case "restore": return t("revisions.source.restore")
+        case "merge": return t("revisions.source.merge")
+        case "split": return t("revisions.source.split")
+        case "offline": return t("revisions.source.offline")
+        case "review": return t("revisions.source.review")
+        case "conflict": return t("revisions.source.conflict")
+        case "import": return t("revisions.source.import")
+        case "chat-apply": return t("revisions.source.chat")
+        case "lektorat-apply": return t("revisions.source.lektorat")
+        case "focus": return t("revisions.source.focus")
+        case "main": return t("revisions.source.main")
+        case "book": return t("revisions.source.book")
+        case "macapp": return t("revisions.source.macapp")
+        default: return source
+        }
+    }
+}
+
+/// Body von `POST …/revisions/:rev/restore` (ab Vertrag api 17, ältere Server
+/// ignorieren ihn): der Stand, den der Nutzer vor sich hatte. Veraltet → `409`,
+/// nichts geschrieben.
+struct RevisionRestoreRequest: Encodable {
+    let expected_updated_at: String
+}
+
+/// Antwort von `POST …/revisions/:rev/restore` — nur das Feld, das die App liest.
+struct RevisionRestoreResponse: Decodable {
+    /// `true` (ab Vertrag api 11): die Fassung entsprach schon dem gespeicherten
+    /// Stand, der Server hat nichts geschrieben. Fehlt sonst.
+    let unchanged: Bool?
 }
 
 struct RevisionListResponse: Decodable {
@@ -82,8 +129,9 @@ struct RevisionDetailResponse: Decodable {
 
 // MARK: - Store
 
+@Observable
 @MainActor
-final class PageRevisionStore: ObservableObject {
+final class PageRevisionStore {
 
     enum Phase: Equatable {
         case idle
@@ -92,15 +140,28 @@ final class PageRevisionStore: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var phase: Phase = .idle
-    @Published private(set) var revisions: [PageRevision] = []
+    private(set) var phase: Phase = .idle
+    private(set) var revisions: [PageRevision] = []
     /// Seite, zu der die geladene Liste gehört — verhindert, dass eine spät
     /// eintreffende Antwort die Liste einer inzwischen anderen Seite überschreibt.
-    @Published private(set) var pageId: Int?
+    private(set) var pageId: Int?
     /// Vorschautext der ausgewählten Revision (Klartext, keine Formatierung).
-    @Published private(set) var previewText: String?
-    @Published private(set) var previewRevisionId: Int?
-    @Published private(set) var isRestoring = false
+    private(set) var previewText: String?
+    private(set) var previewRevisionId: Int?
+    private(set) var isRestoring = false
+
+    enum RestoreOutcome {
+        case restored
+        /// Die Fassung ist bereits der gespeicherte Stand — nichts geschrieben.
+        case unchanged
+        /// Inzwischen hat jemand anders gespeichert — nichts geschrieben. Der
+        /// Nutzer entscheidet, `restore(force: true)` überschreibt.
+        case conflict
+        /// Die Seite hat einen offenen Sync-Konflikt: ihr lokaler Text liegt
+        /// nirgends am Server und ginge beim Übernehmen verloren → gesperrt.
+        case syncConflict
+        case failed
+    }
 
     private let api: APIClient
     /// Vorlauf vor dem Wiederherstellen: offenen Draft sichern + pushen (in
@@ -108,11 +169,16 @@ final class PageRevisionStore: ObservableObject {
     /// verdrahtet). Damit liegt der Stand, den die Wiederherstellung ersetzt,
     /// selbst als Revision am Server — und keine ungepushte lokale Änderung
     /// kann die Wiederherstellung danach per Merge wieder zurückdrehen.
-    private let prepare: () async -> Void
+    /// Liefert den Server-Stempel, den der Nutzer vor sich hatte
+    /// (`SyncEngine.prepareRestore`), `nil` = unbekannt.
+    private let prepare: (_ pageId: Int) async -> String?
+    private let hasOpenConflict: (_ pageId: Int) -> Bool
     private let log = AppLog.revisions
 
-    init(api: APIClient, prepare: @escaping () async -> Void = {}) {
+    init(api: APIClient, prepare: @escaping (_ pageId: Int) async -> String? = { _ in nil },
+         hasOpenConflict: @escaping (_ pageId: Int) -> Bool = { _ in false }) {
         self.api = api
+        self.hasOpenConflict = hasOpenConflict
         self.prepare = prepare
     }
 
@@ -152,11 +218,7 @@ final class PageRevisionStore: ObservableObject {
                                               decode: RevisionDetailResponse.self)
             guard previewRevisionId == revisionId else { return }   // inzwischen weitergeklickt
             let html = response.revision.body_html ?? ""
-            // Klartext wie der Volltext-Index ihn baut — Leerraum-Läufe
-            // kollabieren, damit die Vorschau lesbar bleibt.
             previewText = PageText.plain(html: html, pageName: nil)
-                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
         } catch {
             guard previewRevisionId == revisionId else { return }
             previewText = t("revisions.previewFailed")
@@ -166,27 +228,44 @@ final class PageRevisionStore: ObservableObject {
 
     // MARK: - Wiederherstellen
 
-    /// Stellt die Revision serverseitig wieder her. Liefert `true` bei Erfolg —
-    /// der Aufrufer zieht danach den frischen Stand (Sync) und lädt die offene
-    /// Seite neu.
+    /// Stellt die Revision serverseitig wieder her. Ausser bei `.failed` zieht
+    /// der Aufrufer danach den frischen Stand (Sync) und lädt die offene Seite
+    /// neu — auch bei `.unchanged`: der lokale Stand kann trotzdem abweichen
+    /// (Vorlauf-Push am Lock oder Konflikt gescheitert).
     ///
     /// Der Server schreibt die alte Fassung als NEUE Revision zurück; nichts
     /// geht dabei verloren, auch der überschriebene Stand bleibt als Revision
     /// erhalten. Wiederherstellen ist damit selbst widerrufbar.
-    func restore(revisionId: Int) async -> Bool {
-        guard let pageId, !isRestoring else { return false }
+    ///
+    /// Der mitgeschickte Stempel verhindert, dass eine fremde Änderung, die der
+    /// Nutzer nie gesehen hat, still ersetzt wird (`.conflict`); `force` lässt ihn
+    /// nach der Rückfrage weg.
+    func restore(revisionId: Int, force: Bool = false) async -> RestoreOutcome {
+        guard let pageId, !isRestoring else { return .failed }
         isRestoring = true
         defer { isRestoring = false }
-        await prepare()
+        let seen = await prepare(pageId)
+        // Erst NACH dem Vorlauf prüfen: sein Push kann den Konflikt eben erst
+        // aufgedeckt haben. Gilt auch für `force`.
+        guard !hasOpenConflict(pageId) else {
+            log.notice("Wiederherstellen gesperrt: Seite \(pageId, privacy: .public) hat einen offenen Konflikt")
+            return .syncConflict
+        }
+        let body = force ? nil : seen.map(RevisionRestoreRequest.init(expected_updated_at:))
         do {
-            try await api.sendVoid("/content/pages/\(pageId)/revisions/\(revisionId)/restore",
-                                   method: .POST)
-            log.info("Revision \(revisionId, privacy: .public) für Seite \(pageId, privacy: .public) wiederhergestellt")
-            return true
+            let response = try await api.send("/content/pages/\(pageId)/revisions/\(revisionId)/restore",
+                                              method: .POST, body: body,
+                                              decode: RevisionRestoreResponse.self)
+            let unchanged = response.unchanged == true
+            log.info("Revision \(revisionId, privacy: .public) für Seite \(pageId, privacy: .public) wiederhergestellt (unverändert: \(unchanged, privacy: .public))")
+            return unchanged ? .unchanged : .restored
+        } catch let AuthError.server(status, _, _) where status == 409 {
+            log.notice("Wiederherstellen: Seite \(pageId, privacy: .public) inzwischen geändert (409) — Rückfrage")
+            return .conflict
         } catch {
             phase = .failed(Self.message(for: error))
             log.error("Wiederherstellen fehlgeschlagen: \(error.localizedDescription, privacy: .public)")
-            return false
+            return .failed
         }
     }
 
@@ -202,16 +281,8 @@ final class PageRevisionStore: ObservableObject {
     // MARK: - Fehlertexte
 
     static func message(for error: Error) -> String {
-        if case AuthError.server(let status, _, _) = error {
-            switch status {
-            case 403: return t("revisions.error.forbidden")
-            case 404: return t("revisions.error.notFound")
-            case 423: return t("pageadmin.error.locked")
-            default: break
-            }
-        }
-        if case AuthError.network = error { return t("revisions.error.offline") }
-        if case AuthError.unauthorized = error { return t("revisions.error.forbidden") }
-        return t("revisions.error.generic")
+        error.userMessage(offline: t("revisions.error.offline"), forbidden: t("revisions.error.forbidden"),
+                          notFound: t("revisions.error.notFound"), locked: t("pageadmin.error.locked"),
+                          otherwise: t("revisions.error.generic"))
     }
 }

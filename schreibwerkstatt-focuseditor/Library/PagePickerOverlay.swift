@@ -42,11 +42,11 @@ struct PagePickerOverlay: View {
         let seq: Int
     }
 
-    @EnvironmentObject var library: LibraryStore
+    @Environment(LibraryStore.self) var library
     /// Geteilter UI-Zustand — der Picker beschwört von hier aus die Dialoge
     /// „Neue Seite" / „Umbenennen" / „Löschen" (die Arbeit macht der
     /// PageAdminController, die Dialoge hängen am Editor-Host).
-    @EnvironmentObject var toolbarUI: ToolbarUIState
+    @Environment(ToolbarUIState.self) var toolbarUI
     @Binding var isOpen: Bool
 
     @State var query = ""

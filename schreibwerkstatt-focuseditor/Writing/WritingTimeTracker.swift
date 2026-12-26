@@ -41,12 +41,13 @@
 //
 
 import Foundation
-import Combine
+import Observation
 import AppKit
 import os
 
+@Observable
 @MainActor
-final class WritingTimeTracker: ObservableObject {
+final class WritingTimeTracker {
     private let api: APIClient
     /// Nur melden, wenn angemeldet (sonst 401). Spiegelt `SyncEngine.shouldSync`.
     private let isSignedIn: () -> Bool
@@ -56,7 +57,9 @@ final class WritingTimeTracker: ObservableObject {
     /// Persistenz-Backend (injizierbar → hermetische Tests, produktiv `.standard`).
     private let defaults: UserDefaults
     /// Beobachter für `willTerminate` (im `deinit` wieder abgemeldet).
-    private var terminateObserver: NSObjectProtocol?
+    /// `nonisolated(unsafe)`: nur im `init` gesetzt, danach liest ihn nur `deinit`.
+    @ObservationIgnored private nonisolated(unsafe) var terminateObserver: NSObjectProtocol?
+    @ObservationIgnored private var dayObserver: Task<Void, Never>?
     private let log = AppLog.writingTime
 
     /// Heartbeat-Kadenz — wie die Web-Seite (15 s).
@@ -72,36 +75,36 @@ final class WritingTimeTracker: ObservableObject {
     // MARK: - Eingänge (gespiegelt)
 
     /// Fenster im Vordergrund (Scene-Phase `.active`) — wie beim Sync-Poll.
-    private var isActive = false
+    @ObservationIgnored private var isActive = false
     /// Ob eine Seite im Editor offen ist (vom LibraryStore gemeldet).
-    private var hasOpenPage = false
+    @ObservationIgnored private var hasOpenPage = false
     /// Aktives Buch — Verbuchungs-Schlüssel der gemeldeten Zeit.
-    private var activeBookId: Int?
+    @ObservationIgnored private var activeBookId: Int?
 
     // MARK: - Laufendes Segment
 
     /// Start des aktuell laufenden Zähl-Segments (`nil` = zählt gerade nicht).
-    private var segmentStart: Date?
+    @ObservationIgnored private var segmentStart: Date?
     /// Buch, unter dem das laufende Segment verbucht wird. Eingefroren beim Start,
     /// damit ein Buchwechsel die bereits gezählte Zeit nicht umbucht.
-    private var segmentBookId: Int?
+    @ObservationIgnored private var segmentBookId: Int?
     /// Zeitpunkt der letzten Nutzer-Aktivität (Tippen / Segment-Start). Deckelt die
     /// anrechenbare Zeit (`+ idleThreshold`) und treibt das Idle-Aufwachen. `nil` =
     /// noch keine Aktivität in dieser Sitzung gesehen.
-    private var lastActivityAt: Date?
+    @ObservationIgnored private var lastActivityAt: Date?
 
     /// Noch nicht vom Server bestätigte Sekunden, pro Buch. Wächst bei Sende-
     /// Fehlern (offline) und wird beim nächsten Tick erneut versucht. Jede Änderung
     /// wird persistiert (server-skopiert), damit der Puffer einen Neustart übersteht.
-    private var pending: [Int: Int] = [:] {
+    @ObservationIgnored private var pending: [Int: Int] = [:] {
         didSet { persistPending() }
     }
     /// Server-Slug, zu dem der aktuelle `pending` gehört (Buch-IDs gelten nur am
     /// Server, der sie vergeben hat). Bestimmt den Persistenz-Schlüssel; bei einem
     /// Server-Wechsel über `reset()` umgebunden.
-    private var slug: String
+    @ObservationIgnored private var slug: String
     /// Verhindert überlappende Sendeläufe (Heartbeat + Stop-Flush gleichzeitig).
-    private var isFlushing = false
+    @ObservationIgnored private var isFlushing = false
 
     // MARK: - Heute-Anzeige (lokal, für die UI)
 
@@ -109,12 +112,12 @@ final class WritingTimeTracker: ObservableObject {
     /// die UI („heute X Min geschrieben"). Anders als `pending` wird dieser Wert
     /// beim Senden NICHT abgezogen; er summiert über den Tag und setzt sich beim
     /// Tageswechsel zurück. Server-skopiert persistiert (überlebt Neustart).
-    @Published private(set) var todaySeconds: Int = 0
+    private(set) var todaySeconds: Int = 0
     /// Kalendertag (yyyy-MM-dd), zu dem `todaySeconds` gehört. Wechselt er, wird
     /// die Tages-Summe zurückgesetzt.
-    private var todayStamp: String = WritingTimeTracker.dayStamp()
+    @ObservationIgnored private var todayStamp: String = DayKey.string()
 
-    private var heartbeat: Task<Void, Never>?
+    @ObservationIgnored private var heartbeat: Task<Void, Never>?
 
     init(api: APIClient,
          isSignedIn: @escaping () -> Bool,
@@ -131,9 +134,15 @@ final class WritingTimeTracker: ObservableObject {
         self.pending = Self.loadPersisted(slug: self.slug, defaults: defaults)
         loadToday()
         if observeTermination { observeTerminate() }
+        dayObserver = Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: .NSCalendarDayChanged).map({ _ in () }) {
+                self?.startNewDayIfNeeded()
+            }
+        }
     }
 
     deinit {
+        dayObserver?.cancel()
         if let terminateObserver {
             NotificationCenter.default.removeObserver(terminateObserver)
         }
@@ -292,13 +301,18 @@ final class WritingTimeTracker: ObservableObject {
     /// Schreibt die angerechneten Sekunden der Tages-Summe gut (für die UI). Beim
     /// Tageswechsel wird zuvor auf 0 zurückgesetzt.
     private func creditToday(_ seconds: Int) {
-        let today = Self.dayStamp(now())
-        if today != todayStamp {
-            todayStamp = today
-            todaySeconds = 0
-        }
+        startNewDayIfNeeded()
         todaySeconds += seconds
         persistToday()
+    }
+
+    /// Setzt „heute" nach Mitternacht zurück — auch ohne neue Schreibzeit, sonst
+    /// stünde die Zahl von gestern bis zum nächsten Tastendruck da.
+    func startNewDayIfNeeded() {
+        let today = DayKey.string(for: now())
+        guard today != todayStamp else { return }
+        todayStamp = today
+        todaySeconds = 0
     }
 
     // MARK: - Heartbeat (Task-Loop wie SyncEngine.startPolling)
@@ -435,18 +449,6 @@ final class WritingTimeTracker: ObservableObject {
 
     private static let todayKeyPrefix = ServerScopedKey.writingTimeToday.rawValue + "."
 
-    /// Lokaler Kalendertag als stabiler Schlüssel (locale-unabhängig, ISO-Datum).
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
-    private static func dayStamp(_ date: Date = Date()) -> String {
-        dayFormatter.string(from: date)
-    }
-
     /// Persistiert die Tages-Summe (Tag + Sekunden) unter dem aktuellen Server-Slug.
     private func persistToday() {
         let key = Self.todayKeyPrefix + slug
@@ -456,7 +458,7 @@ final class WritingTimeTracker: ObservableObject {
     /// Lädt die Tages-Summe des aktuellen Servers zurück — aber nur, wenn sie zum
     /// heutigen Kalendertag gehört; sonst frisch bei 0 beginnen (Tageswechsel).
     private func loadToday() {
-        let today = Self.dayStamp(now())
+        let today = DayKey.string(for: now())
         let raw = defaults.dictionary(forKey: Self.todayKeyPrefix + slug)
         if let raw, raw["day"] as? String == today, let secs = raw["seconds"] as? Int, secs > 0 {
             todayStamp = today

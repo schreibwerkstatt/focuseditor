@@ -2,9 +2,9 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Schreibwerkstatt — Client-Vertrag (macOS, Android)",
-    "version": "api 6 · editorApi 1",
+    "version": "api 23 · editorApi 1",
     "description": "Die REST-Fläche, die die nativen Clients nutzen. Regeln, Versionen und Ablauf: contract/README.md. Antworten dürfen Felder tragen, die hier nicht stehen — ein Client ignoriert sie.",
-    "x-api": 6,
+    "x-api": 23,
     "x-editor-api": 1
   },
   "components": {
@@ -99,6 +99,21 @@
             },
             "required": [
               "enabled"
+            ]
+          },
+          "user": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "email": {
+                "type": "string",
+                "description": "Adresse des Kontos, zu dem das Token gehört."
+              }
+            },
+            "required": [
+              "email"
             ]
           },
           "userSettings": {
@@ -444,7 +459,7 @@
           },
           "merged": {
             "const": true,
-            "description": "Nur PUT mit `base_html`: der Server hat gegen einen fremden Stand kollisionsfrei block-gemergt. `html` ist der neue Stand — lokal übernehmen. Der gemergte Write trägt keine Save-Kennung (`last_save_id: null`): Wiederholung und Nachfolger laufen erneut durch den Merge — Nachfolger mit `base_html` = zuletzt gesendetem Stand."
+            "description": "Nur PUT mit `base_html`: der Server hat gegen einen fremden Stand kollisionsfrei block-gemergt. `html` ist der neue Stand — lokal übernehmen. Merge auch innerhalb eines Absatzes, solange sich die Änderungen auf Wort-Ebene nicht überlappen. Nach aussen trägt der gemergte Stand keine Save-Kennung (`last_save_id: null`); eine Wiederholung desselben Pushs (gleiche `save_id`) antwortet `save_match: replay` + `merged: true` ohne Write, ein Nachfolger läuft erneut durch den Merge — Nachfolger mit `base_html` = zuletzt gesendetem Stand."
           }
         },
         "required": [
@@ -689,7 +704,7 @@
               "string",
               "null"
             ],
-            "description": "focus | main | book | chat-apply | lektorat-apply | import | conflict | macapp | split | restore. Unbekannter Wert → roh anzeigen."
+            "description": "focus | main | book | chat-apply | lektorat-apply | review | import | conflict | macapp | split | restore | offline | merge. Unbekannter Wert → roh anzeigen."
           },
           "user_email": {
             "type": [
@@ -714,7 +729,7 @@
               "string",
               "null"
             ],
-            "description": "`baseline` = Stand vor dem ersten Save, `restored from #<id>`, `split → #<id>` / `split from #<id>`, `before split`."
+            "description": "`baseline` = Stand vor dem ersten Save, `restored from #<id>`, `split → #<id>` / `split from #<id>`, `before split`, `merge from #<id>`, `before merge`."
           },
           "pinned": {
             "type": "integer",
@@ -798,6 +813,19 @@
           "revision"
         ]
       },
+      "RestoreRequest": {
+        "type": "object",
+        "properties": {
+          "expected_updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional: Stempel des Abschnitts, wie der User ihn sah. Veraltet → 409 PAGE_CONFLICT, nichts geschrieben. Ohne Stempel wird überschrieben (bewusst erzwungen).",
+            "format": "date-time"
+          }
+        }
+      },
       "RestoreResponse": {
         "type": "object",
         "properties": {
@@ -809,6 +837,10 @@
           },
           "page": {
             "$ref": "#/components/schemas/Page"
+          },
+          "unchanged": {
+            "type": "boolean",
+            "description": "true: die Fassung entsprach schon dem gespeicherten Stand (auch bis auf Block-IDs), nichts geschrieben; `page` ist der unveränderte Stand. Fehlt sonst."
           }
         },
         "required": [
@@ -995,10 +1027,36 @@
             "items": {
               "type": "string"
             }
+          },
+          "allow_duplicate": {
+            "type": "boolean",
+            "description": "`true` übersteuert `409 DUPLICATE_URL`: zwei Zitate aus derselben Seite sind zwei Fundstücke."
           }
         },
         "required": [
           "book_id"
+        ]
+      },
+      "ResearchLink": {
+        "type": "object",
+        "properties": {
+          "link_id": {
+            "type": "integer"
+          },
+          "target_kind": {
+            "type": "string",
+            "description": "chapter | page | figure | location | scene | beat | … — unbekannter Wert → Link ignorieren."
+          },
+          "target_id": {
+            "type": "integer"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_kind",
+          "target_id"
         ]
       },
       "ResearchItem": {
@@ -1039,6 +1097,10 @@
             "type": "integer",
             "description": "0/1."
           },
+          "status": {
+            "type": "string",
+            "description": "Einarbeitungs-Stufe: offen | in_arbeit | eingearbeitet | verworfen. Unbekannter Wert → wie `offen` behandeln."
+          },
           "created_at": {
             "type": "string",
             "description": "Server-Zeitstempel, ISO-8601 UTC mit Millisekunden (`…T…:…:….sssZ`). Unverändert zurückschicken.",
@@ -1061,8 +1123,15 @@
               "$ref": "#/components/schemas/ResearchUrl"
             }
           },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResearchLink"
+            }
+          },
           "has_image": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Bild abrufbar über `GET /research/{id}/image`."
           },
           "has_doc": {
             "type": "boolean"
@@ -1079,6 +1148,55 @@
           "book_id",
           "kind",
           "urls"
+        ]
+      },
+      "ResearchScrapeRequest": {
+        "type": "object",
+        "properties": {
+          "url_id": {
+            "type": "integer",
+            "description": "Welcher Link des Fundstücks gelesen wird; ohne Angabe der erste."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "`true` ersetzt auch gefüllte Felder; sonst wird nur Leeres gefüllt."
+          }
+        }
+      },
+      "ResearchScrapeResponse": {
+        "type": "object",
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/ResearchItem"
+          },
+          "filled": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Übernommene Felder: title | body | source | url_label."
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Gefüllte Felder, die stehen blieben (ohne `overwrite`)."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Text an 20 000 Zeichen gekappt."
+          },
+          "final_url": {
+            "type": "string",
+            "description": "URL nach Redirects."
+          }
+        },
+        "required": [
+          "item",
+          "filled",
+          "skipped",
+          "truncated"
         ]
       },
       "ResearchClientItem": {
@@ -1132,6 +1250,370 @@
           "urls"
         ]
       },
+      "IdeeStatus": {
+        "enum": [
+          "offen",
+          "in_arbeit",
+          "erledigt",
+          "verworfen"
+        ],
+        "description": "Bearbeitungsstufe (lib/ideen-status.js). Reihenfolge = Spaltenfolge im Board. `verworfen` ist eine Stufe, kein Löschen. Unbekannter Wert → wie `offen` behandeln."
+      },
+      "IdeeCheckHint": {
+        "type": "object",
+        "properties": {
+          "beleg": {
+            "type": "string",
+            "description": "Textstelle, die die Pendenz nach Ansicht des Auto-Erledigt-Checks erledigt."
+          },
+          "page_id": {
+            "type": "integer",
+            "description": "Abschnitt, in dem der Beleg steht."
+          },
+          "page_name": {
+            "type": "string",
+            "description": "Name dieses Abschnitts (leer, falls unbekannt)."
+          },
+          "begruendung": {
+            "type": "string",
+            "description": "Begründung des Checks; leer, wenn keine."
+          },
+          "at": {
+            "type": "string",
+            "description": "Zeitpunkt des Hinweises.",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "beleg",
+          "page_id",
+          "page_name",
+          "begruendung",
+          "at"
+        ]
+      },
+      "IdeeLink": {
+        "type": "object",
+        "properties": {
+          "link_id": {
+            "type": "integer",
+            "description": "Id der Verknüpfung (zum Lösen)."
+          },
+          "target_kind": {
+            "enum": [
+              "research",
+              "beat",
+              "thread",
+              "motif",
+              "draft"
+            ],
+            "description": "Ziel-Katalog: Recherche-Fundstück, Plot-Beat, Handlungsstrang, Motiv, Werkstatt-Figur. Unbekannter Wert → Link ignorieren."
+          },
+          "target_id": {
+            "type": "integer"
+          },
+          "label": {
+            "type": "string",
+            "description": "Name des Ziels zur Lesezeit; leer, wenn keiner."
+          }
+        },
+        "required": [
+          "link_id",
+          "target_kind",
+          "target_id",
+          "label"
+        ]
+      },
+      "IdeeSource": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "Herkunft (lib/ideen-status.js#IDEE_SOURCE_KINDS): vorschlagender Chat (`chat_page`, `chat_book`, `chat_research`, `chat_plot`, `chat_ideen`) oder Analyse-Befund (`chapter_review`, `book_review`, `continuity`, `redundancy`, `narrative_profile`). Unbekannter Wert → Eintrag ignorieren."
+          },
+          "ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Schlüssel des Befunds innerhalb seiner Herkunft (nur Dubletten-Sperre, nicht zur Anzeige)."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Wann diese Herkunft entstand (bei einer zusammengeführten Idee: wann der aufgegangene Teil angelegt wurde).",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "kind",
+          "ref",
+          "created_at"
+        ]
+      },
+      "Idee": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "book_id": {
+            "type": "integer"
+          },
+          "page_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Abschnitts-Anker; null bei Kapitel- oder Buch-Idee."
+          },
+          "page_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chapter_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Kapitel-Anker; null bei Abschnitts- oder Buch-Idee."
+          },
+          "chapter_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lane_chapter_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Kapitel, unter dem die Idee im Board steht: das Kapitel selbst bzw. das Kapitel ihres Abschnitts; null bei Buch-Idee oder Abschnitt ohne Kapitel."
+          },
+          "lane_chapter_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "status": {
+            "$ref": "#/components/schemas/IdeeStatus"
+          },
+          "status_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Zeitpunkt des letzten Stufenwechsels; null, solange die Idee in ihrer Anfangsstufe steht.",
+            "format": "date-time"
+          },
+          "sort_order": {
+            "type": "integer",
+            "description": "Manuelle Reihenfolge innerhalb einer Board-Zelle (0 = ungeordnet, dann neueste zuerst)."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Server-Zeitstempel, ISO-8601 UTC mit Millisekunden (`…T…:…:….sssZ`). Unverändert zurückschicken.",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Server-Zeitstempel, ISO-8601 UTC mit Millisekunden (`…T…:…:….sssZ`). Unverändert zurückschicken.",
+            "format": "date-time"
+          },
+          "anchored_at": {
+            "type": "string",
+            "description": "Seit wann die Idee an ihrem aktuellen Ort hängt: Anlage bzw. letzter Anker-Wechsel (Abschnitt, Kapitel, Buch). Bei Ideen von vor api 14 das Anlegedatum.",
+            "format": "date-time"
+          },
+          "due_date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optionale Fälligkeit als Kalendertag `YYYY-MM-DD` (keine Uhrzeit, keine Zeitzone); null = ohne Termin. Seit api 15.",
+            "format": "date"
+          },
+          "check_hint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IdeeCheckHint"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hinweis des Auto-Erledigt-Checks; null, wenn keiner vorliegt. Fällt mit jedem Stufenwechsel weg."
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IdeeLink"
+            },
+            "description": "Verknüpfungen in Katalog-Reihenfolge; leer, wenn keine."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IdeeSource"
+            },
+            "description": "Herkunft, älteste zuerst; leer = von Hand angelegt. Mehrere Einträge trägt eine Idee, in die andere zusammengeführt wurden."
+          },
+          "duplicate": {
+            "type": "boolean",
+            "description": "Nur in der Antwort von `POST /ideen`: dieselbe Herkunft (`source.kind` + `source.ref`) war schon festgehalten; geliefert wird die vorhandene Idee, nichts neu angelegt."
+          }
+        },
+        "required": [
+          "id",
+          "book_id",
+          "page_id",
+          "chapter_id",
+          "content",
+          "status",
+          "created_at",
+          "updated_at",
+          "check_hint",
+          "links",
+          "sources"
+        ]
+      },
+      "IdeenBoard": {
+        "type": "object",
+        "properties": {
+          "statuses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IdeeStatus"
+            },
+            "description": "Alle Stufen in Spaltenfolge."
+          },
+          "stages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IdeeStatus"
+            },
+            "description": "Im Buch aktive Stufen (immer mit `offen` und `erledigt`). In eine inaktive Stufe lässt sich nicht wechseln; wer schon dort steht, bleibt sichtbar."
+          },
+          "ideen": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Idee"
+            },
+            "description": "Alle eigenen Ideen des Buchs, jede Stufe, neueste zuerst. Ungefiltert — Filter macht der Client."
+          },
+          "auto_check": {
+            "type": "boolean",
+            "description": "Persönlicher Schalter des Auto-Erledigt-Checks."
+          }
+        },
+        "required": [
+          "statuses",
+          "stages",
+          "ideen"
+        ]
+      },
+      "IdeeCreateRequest": {
+        "type": "object",
+        "properties": {
+          "book_id": {
+            "type": "integer"
+          },
+          "page_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Abschnitts-Anker. Höchstens einer von `page_id`/`chapter_id`; keiner = Buch-Idee."
+          },
+          "chapter_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Kapitel-Anker. Ein Kapitel mit genau einem Abschnitt wird zu diesem Abschnitt."
+          },
+          "content": {
+            "type": "string",
+            "description": "Getrimmt 1–4000 Zeichen.",
+            "maxLength": 4000
+          },
+          "due_date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optionale Fälligkeit `YYYY-MM-DD`; fehlt/null = ohne Termin. Ungültiger Tag → `400 INVALID_DUE_DATE`.",
+            "format": "date"
+          },
+          "source": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "description": "Herkunft, ein Wert aus lib/ideen-status.js#IDEE_SOURCE_KINDS. Unbekannter Wert → die Idee wird trotzdem angelegt, nur ohne Herkunft."
+              },
+              "ref": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Schlüssel des Befunds, höchstens 200 Zeichen (länger → ohne Schlüssel gespeichert). Gesetzt: dieselbe Person legt denselben Befund im Buch nur einmal an."
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "description": "Optional. Fehlt = von Hand angelegt. Eine ungültige Herkunft verhindert nie das Anlegen."
+          }
+        },
+        "required": [
+          "book_id",
+          "content"
+        ]
+      },
+      "IdeeUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "Getrimmt 1–4000 Zeichen.",
+            "maxLength": 4000
+          },
+          "status": {
+            "$ref": "#/components/schemas/IdeeStatus"
+          },
+          "due_date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Fälligkeit `YYYY-MM-DD` setzen; `null` entfernt den Termin. Ändert weder Stufe noch Board-Rang.",
+            "format": "date"
+          },
+          "page_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Umzug an diesen Abschnitt (leert `chapter_id`)."
+          },
+          "chapter_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Umzug an dieses Kapitel (leert `page_id`). `page_id: null` UND `chapter_id: null` zusammen = zurück zur Buch-Idee."
+          }
+        },
+        "description": "Alle Felder optional, mindestens eines. Umzug nur, solange die Idee offen ist und bleibt (`offen`/`in_arbeit`)."
+      },
       "JobCreated": {
         "type": "object",
         "properties": {
@@ -1175,6 +1657,10 @@
               "string",
               "null"
             ]
+          },
+          "gruppe": {
+            "type": "integer",
+            "description": "Nur OpenThesaurus: Bedeutungsgruppe (0, 1, …), Einträge einer Gruppe stehen zusammen. Fehlt bei KI-Vorschlägen."
           }
         },
         "required": [
@@ -1460,6 +1946,13 @@
           },
           "satz": {
             "type": "string"
+          },
+          "wort_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Position des Worts in `satz` (Zeichen, 0-basiert). Wählt das gemeinte Vorkommen; fehlt sie oder passt sie nicht, gilt das erste."
           },
           "book_id": {
             "type": [
@@ -2263,6 +2756,16 @@
             }
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "",
@@ -2270,6 +2773,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RestoreResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "error_code: INVALID_EXPECTED_UPDATED_AT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
@@ -2300,6 +2813,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageConflict"
                 }
               }
             }
@@ -2439,7 +2962,8 @@
         "x-clients": [
           "android"
         ],
-        "summary": "Recherche-Board eines Buchs (reduzierte Form für Device-Token)",
+        "summary": "Recherche-Board eines Buchs (Device-Token: reduzierte Form, mit `view=board` die volle)",
+        "description": "Ohne `view` die reduzierte Form `ResearchClientItem` (Bestandsblick der Browser-Erweiterung). `view=board` liefert die volle Form `ResearchItem` wie die Web-App — nur mit `content:write`-Token, sonst `403 DEVICE_SCOPE_FORBIDDEN`. `limit` Default 50, Maximum 200. Seitenweise per `offset`: weiterladen, bis eine Seite kürzer als `limit` ist. Ohne `archived=1` nur nicht archivierte Fundstücke.",
         "parameters": [
           {
             "name": "book_id",
@@ -2474,24 +2998,72 @@
             }
           },
           {
-            "name": "limit",
+            "name": "tag",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "archived",
             "in": "query",
             "required": false,
             "schema": {
               "type": "integer"
+            },
+            "description": "`1` = archivierte mitliefern."
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "board"
+              ]
+            },
+            "description": "`board` = volle Item-Form (nur `content:write`)."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200
             }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Überspringt so viele Treffer derselben Sortierung (seitenweises Laden)."
           }
         ],
         "responses": {
           "200": {
-            "description": "",
+            "description": "Mit `view=board`: `ResearchItem[]`, sonst `ResearchClientItem[]`.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ResearchClientItem"
-                  }
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ResearchItem"
+                      }
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ResearchClientItem"
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -2543,6 +3115,17 @@
           "android"
         ],
         "summary": "Fundstück anlegen (geteilter Link)",
+        "description": "Optionaler Header `Idempotency-Key` (8–100 Zeichen `[A-Za-z0-9_-]`): derselbe Schlüssel desselben Kontos liefert 24 h lang die erste Antwort noch einmal (Header `Idempotent-Replayed: true`) statt erneut anzulegen — auch vor der Dubletten-Prüfung, eine Wiederholung bekommt also kein `409` auf sich selbst.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -2596,6 +3179,479 @@
           },
           "409": {
             "description": "Trägt `existing_id`; übersteuerbar mit `allow_duplicate: true`. error_code: DUPLICATE_URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/research/{id}/image": {
+      "post": {
+        "x-clients": [
+          "android"
+        ],
+        "summary": "Bild an ein Fundstück hängen (ersetzt ein vorhandenes)",
+        "description": "Body = Bildbytes, `Content-Type: image/*`, bis 12 MB. Der Server normalisiert (sharp). Ein `note`/`link`-Fundstück wird dabei zu `kind: image`.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "image/*": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`NO_IMAGE`: leerer Body oder kein `image/*`. `IMAGE_INVALID`: Bild nicht lesbar. error_code: INVALID_ID | NO_IMAGE | IMAGE_INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token fehlt, unbekannt, widerrufen oder abgelaufen; Konto gesperrt/gelöscht. error_code: NOT_LOGGED_IN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope oder Buchrolle reicht nicht. error_code: DEVICE_SCOPE_FORBIDDEN | NO_BOOK_ACCESS | INSUFFICIENT_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "error_code: ITEM_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/research/{id}/scrape": {
+      "post": {
+        "x-clients": [
+          "android"
+        ],
+        "summary": "Link eines Fundstücks serverseitig lesen und Titel/Text/Herkunft übernehmen",
+        "description": "Nicht-destruktiv per Default: gefüllt wird nur, was leer ist (`skipped` nennt den Rest). Kein KI-Aufruf. Nur `content:write`.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResearchScrapeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchScrapeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "error_code: INVALID_ID | NO_URL | INVALID_URL | SCRAPE_BLOCKED | SCRAPE_NOT_HTML",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token fehlt, unbekannt, widerrufen oder abgelaufen; Konto gesperrt/gelöscht. error_code: NOT_LOGGED_IN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope oder Buchrolle reicht nicht. error_code: DEVICE_SCOPE_FORBIDDEN | NO_BOOK_ACCESS | INSUFFICIENT_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "error_code: ITEM_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Seite erreicht, aber ohne Text (setzt ihren Inhalt erst im Browser zusammen). error_code: SCRAPE_EMPTY",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "error_code: SCRAPE_HTTP_ERROR | SCRAPE_TOO_LARGE | SCRAPE_UNAVAILABLE | SCRAPE_FAILED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "error_code: SCRAPE_TIMEOUT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ideen/board": {
+      "get": {
+        "x-clients": [
+          "android"
+        ],
+        "summary": "Ideen-Board eines Buchs: alle eigenen Ideen, Stufen",
+        "parameters": [
+          {
+            "name": "book_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdeenBoard"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "error_code: INVALID_ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token fehlt, unbekannt, widerrufen oder abgelaufen; Konto gesperrt/gelöscht. error_code: NOT_LOGGED_IN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope oder Buchrolle reicht nicht. error_code: DEVICE_SCOPE_FORBIDDEN | NO_BOOK_ACCESS | INSUFFICIENT_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ideen": {
+      "post": {
+        "x-clients": [
+          "android"
+        ],
+        "summary": "Idee anlegen (an Abschnitt, Kapitel oder Buch)",
+        "description": "Optionaler Header `Idempotency-Key` (8–100 Zeichen `[A-Za-z0-9_-]`): derselbe Schlüssel desselben Kontos liefert 24 h lang die erste Antwort noch einmal (Header `Idempotent-Replayed: true`) statt erneut anzulegen — für ein Nachspielen nach verlorener Antwort.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdeeCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Idee"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`INVALID_SCOPE`: `page_id` und `chapter_id` zugleich. `CONTENT_TOO_LONG`: über 4000 Zeichen nach dem Trimmen. `INVALID_DUE_DATE`: `due_date` kein gültiger Tag `YYYY-MM-DD`. `BOOK_MISMATCH`: Anker gehört nicht zum Buch. error_code: BOOKID_REQ | INVALID_SCOPE | CONTENT_REQ | CONTENT_TOO_LONG | INVALID_DUE_DATE | BOOK_MISMATCH",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token fehlt, unbekannt, widerrufen oder abgelaufen; Konto gesperrt/gelöscht. error_code: NOT_LOGGED_IN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope oder Buchrolle reicht nicht. error_code: DEVICE_SCOPE_FORBIDDEN | NO_BOOK_ACCESS | INSUFFICIENT_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ideen/{id}": {
+      "patch": {
+        "x-clients": [
+          "android"
+        ],
+        "summary": "Idee ändern: Text, Stufe, Fälligkeit, Anker-Umzug",
+        "description": "Ein Wechsel der Stufe oder des Ankers ist ein Zellwechsel im Board: `sort_order` wird 0 (oben in der neuen Zelle). Ein Anker-Wechsel setzt ausserdem `anchored_at` neu. Gleiche Stufe bzw. gleicher Anker ändert beides nicht.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdeeUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Idee"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`IDEE_STATUS_INACTIVE`: Stufe im Buch abgeschaltet (`stages`). `IDEE_CLOSED`: Umzug einer erledigten/verworfenen Idee oder Umzug und Abschluss im selben Request. `NO_FIELDS`: kein auswertbares Feld. error_code: INVALID_ID | CONTENT_REQ | CONTENT_TOO_LONG | INVALID_STATUS | IDEE_STATUS_INACTIVE | INVALID_DUE_DATE | INVALID_SCOPE | INVALID_PAGE_ID | INVALID_CHAPTER_ID | IDEE_CLOSED | BOOK_MISMATCH | NO_FIELDS",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token fehlt, unbekannt, widerrufen oder abgelaufen; Konto gesperrt/gelöscht. error_code: NOT_LOGGED_IN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope oder Buchrolle reicht nicht. error_code: DEVICE_SCOPE_FORBIDDEN | NO_BOOK_ACCESS | INSUFFICIENT_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Gibt es nicht oder gehört einem anderen Konto. error_code: IDEE_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "x-clients": [
+          "android"
+        ],
+        "summary": "Idee löschen (endgültig; «verworfen» ist die Stufe dafür)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "error_code: INVALID_ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token fehlt, unbekannt, widerrufen oder abgelaufen; Konto gesperrt/gelöscht. error_code: NOT_LOGGED_IN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope oder Buchrolle reicht nicht. error_code: DEVICE_SCOPE_FORBIDDEN | NO_BOOK_ACCESS | INSUFFICIENT_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Gibt es nicht (mehr) oder gehört einem anderen Konto — bei einer Wiederholung als erledigt werten. error_code: IDEE_NOT_FOUND",
             "content": {
               "application/json": {
                 "schema": {
@@ -3149,7 +4205,17 @@
             "required": false,
             "schema": {
               "type": "string"
-            }
+            },
+            "description": "Höchstens 120 Zeichen; ein längeres «Wort» liefert eine leere Liste ohne Abruf."
+          },
+          {
+            "name": "book_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Buch: bestimmt die Sprache (nur Deutsch), die Schweizer Schreibung (ss statt ß, wie bei den KI-Synonymen) und verlangt mindestens Rolle lektor."
           }
         ],
         "responses": {
@@ -3175,6 +4241,16 @@
           },
           "403": {
             "description": "Scope oder Buchrolle reicht nicht. error_code: DEVICE_SCOPE_FORBIDDEN | NO_BOOK_ACCESS | INSUFFICIENT_ROLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "error_code: THESAURUS_UNAVAILABLE",
             "content": {
               "application/json": {
                 "schema": {

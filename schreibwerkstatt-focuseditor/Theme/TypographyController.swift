@@ -23,7 +23,7 @@
 //
 
 import SwiftUI
-import Combine
+import Observation
 
 /// Schriftfamilie des Fliesstexts. RawValue wird persistiert.
 enum EditorFontFamily: String, CaseIterable, Identifiable {
@@ -87,9 +87,10 @@ enum PaperTone: String, CaseIterable, Identifiable {
 /// CSS-fertiges Payload an die Editor-Bridge weiter. `bind(_:)` koppelt die
 /// Bridge nach (wie FocusController) — bis dahin trägt die Bridge den
 /// persistierten Default selbst (Boot-Pull greift dann korrekt).
+@Observable
 @MainActor
-final class TypographyController: ObservableObject {
-    private weak var bridge: EditorBridge?
+final class TypographyController {
+    @ObservationIgnored private weak var bridge: EditorBridge?
 
     // UserDefaults-Schlüssel (auch von EditorBridge gelesen, damit der Boot-Pull
     // schon vor `bind(_:)` den richtigen Wert liefert).
@@ -109,23 +110,23 @@ final class TypographyController: ObservableObject {
     static let measureRange: ClosedRange<Double> = 40...100   // in `ch`; 0 = aus
     static let focusDimRange: ClosedRange<Double> = 0.05...0.6   // Opazität der abgeblendeten Umgebung
 
-    @Published var fontSize: Double { didSet { persist(fontSize, Key.fontSize); apply() } }
-    @Published var lineHeight: Double { didSet { persist(lineHeight, Key.lineHeight); apply() } }
+    var fontSize: Double { didSet { persist(fontSize, Key.fontSize); apply() } }
+    var lineHeight: Double { didSet { persist(lineHeight, Key.lineHeight); apply() } }
     /// Maximale Spaltenbreite in `ch`. 0 = unbegrenzt (Editor-Default).
-    @Published var measure: Double { didSet { persist(measure, Key.measure); apply() } }
-    @Published var fontFamily: EditorFontFamily {
+    var measure: Double { didSet { persist(measure, Key.measure); apply() } }
+    var fontFamily: EditorFontFamily {
         didSet { UserDefaults.standard.set(fontFamily.rawValue, forKey: Key.fontFamily); apply() }
     }
-    @Published var paperTone: PaperTone {
+    var paperTone: PaperTone {
         didSet { UserDefaults.standard.set(paperTone.rawValue, forKey: Key.paperTone); apply() }
     }
     /// Eigene Fokus-Abdunklung aktiv? Aus = Editor-Default (theme-korrekt, kein
     /// Override). An = überschreibt die Opazität der nicht-aktiven Absätze.
-    @Published var focusDimEnabled: Bool {
+    var focusDimEnabled: Bool {
         didSet { UserDefaults.standard.set(focusDimEnabled, forKey: Key.focusDimEnabled); apply() }
     }
     /// Opazität der abgeblendeten Umgebung (kleiner = stärker abgedunkelt).
-    @Published var focusDimOpacity: Double {
+    var focusDimOpacity: Double {
         didSet { persist(focusDimOpacity, Key.focusDimOpacity); apply() }
     }
 

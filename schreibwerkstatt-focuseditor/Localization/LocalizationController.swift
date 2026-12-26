@@ -10,25 +10,25 @@
 //
 
 import Foundation
-import Combine
+import Observation
 
-/// MainActor-ObservableObject als Re-Render-Auslöser für SwiftUI. Der eigentliche
-/// Lookup läuft über den nicht-isolierten `L10nStore`; dieser Controller hält nur
-/// die gewählte Sprache, persistiert sie und schiebt die effektive Locale in den
-/// Store. Views, die ihn als `@EnvironmentObject` halten, rendern bei einem
-/// Sprachwechsel neu (und lesen damit frische `t()`-Werte).
+/// Hält die gewählte Sprache, persistiert sie und schiebt die effektive Locale in
+/// den nicht-isolierten `L10nStore`, über den jeder Lookup läuft. Das Neu-Rendern
+/// bei einem Sprachwechsel löst der Store selbst aus (er ist `Observable`); den
+/// Controller braucht nur, wer die Wahl anzeigt oder ändert.
+@Observable
 @MainActor
-final class LocalizationController: ObservableObject {
-    static let storageKey = "app.language"
+final class LocalizationController {
+    static let storageKey = AppLanguage.storageKey
 
-    private weak var bridge: EditorBridge?
+    @ObservationIgnored private weak var bridge: EditorBridge?
 
     /// „Lokale Wahl gewinnt, sonst folgt der Server" — inklusive der Regel, dass
     /// ein eingespielter Server-Wert NICHT als lokale Wahl zählen darf
     /// ([ServerSeededChoice](../Theme/ServerSeededChoice.swift)).
     private let choice = ServerSeededChoice(storageKey: LocalizationController.storageKey)
 
-    @Published var language: AppLanguage {
+    var language: AppLanguage {
         didSet {
             choice.persist(language.rawValue)
             apply()
@@ -36,11 +36,10 @@ final class LocalizationController: ObservableObject {
     }
 
     /// Effektive Locale ("de" oder "en") — abgeleitet aus `language` bzw. System.
-    @Published private(set) var locale: String = "de"
+    private(set) var locale: String = AppLanguage.stored.localeCode
 
     init() {
-        let raw = UserDefaults.standard.string(forKey: Self.storageKey) ?? ""
-        language = AppLanguage(rawValue: raw) ?? .system
+        language = AppLanguage.stored
         apply()
     }
 
@@ -61,7 +60,7 @@ final class LocalizationController: ObservableObject {
         guard let raw = await bridge.serverLocale() else { return }
         // Server liefert ggf. eine regionale Locale (z. B. "de-CH", s. CLAUDE.md
         // getBookLocale) — exakte `rawValue`-Zuordnung würde daran scheitern. Auf
-        // de/en normalisieren (gleiche Regel wie `resolveLocale`).
+        // de/en normalisieren (gleiche Regel wie `AppLanguage.localeCode`).
         let server: AppLanguage = raw.lowercased().hasPrefix("de") ? .de : .en
         // Erneut prüfen: der `await` oben gibt dem Nutzer Zeit, inzwischen selbst
         // zu wählen — die lokale Wahl darf der Seed nicht überschreiben.
@@ -70,21 +69,8 @@ final class LocalizationController: ObservableObject {
     }
 
     private func apply() {
-        let resolved = Self.resolveLocale(for: language)
+        let resolved = language.localeCode
         locale = resolved
         L10nStore.shared.setLocale(resolved)
-    }
-
-    /// Bildet die gewählte Sprache auf eine konkrete Locale ab. `system` liest die
-    /// bevorzugte Systemsprache; alles außer Deutsch fällt auf Englisch (die App
-    /// liefert genau de/en).
-    private static func resolveLocale(for language: AppLanguage) -> String {
-        switch language {
-        case .de: return "de"
-        case .en: return "en"
-        case .system:
-            let pref = Locale.preferredLanguages.first ?? "de"
-            return pref.lowercased().hasPrefix("de") ? "de" : "en"
-        }
     }
 }

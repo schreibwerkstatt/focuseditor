@@ -12,9 +12,12 @@
 import XCTest
 
 /// Fängt alle Requests der Test-Session ab und liefert eine vorprogrammierte
-/// Antwort. URLProtocol läuft auf einem eigenen Thread → Handler thread-sicher.
-final class MockURLProtocol: URLProtocol {
+/// Antwort. URLProtocol läuft auf einem eigenen Thread → die Klasse ist `nonisolated`.
+nonisolated final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    /// Künstliche Latenz einer Route. Eigener Haken, weil der Handler auf dem
+    /// Main-Thread läuft und dort alles anhielte.
+    nonisolated(unsafe) static var delay: (@Sendable (URLRequest) -> TimeInterval)?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -25,7 +28,10 @@ final class MockURLProtocol: URLProtocol {
             return
         }
         do {
-            let (response, data) = try handler(request)
+            if let wait = Self.delay?(request), wait > 0 { Thread.sleep(forTimeInterval: wait) }
+            // Die Handler lesen und schreiben Zustand der (MainActor-)Tests.
+            let request = self.request
+            let (response, data) = try DispatchQueue.main.sync { try handler(request) }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)

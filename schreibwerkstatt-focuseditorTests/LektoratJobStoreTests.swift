@@ -179,6 +179,22 @@ final class LektoratJobStoreTests: XCTestCase {
         XCTAssertEqual(store.phase, .done(count: 1), "transiente Lesefehler dürfen nicht abbrechen")
     }
 
+    /// „Später noch einmal" (408/429) beendet das Warten nicht, ein 404 sofort.
+    func testRateLimitIsRetriedButMissingJobEndsAtOnce() async throws {
+        let (store, _) = makeStore(pollResponses: [
+            (429, #"{"error_code":"RATE_LIMITED"}"#), (408, "{}"),
+            (200, #"{"status":"done","result":{"fehler":[{},{}]}}"#)])
+        store.start(pageId: 1, bookId: nil, pageName: nil)
+        try await waitForTerminal(store)
+        XCTAssertEqual(store.phase, .done(count: 2))
+
+        let (gone, calls) = makeStore(pollResponses: [(404, "{}")])
+        gone.start(pageId: 1, bookId: nil, pageName: nil)
+        try await waitForTerminal(gone)
+        guard case .failed = gone.phase else { return XCTFail("erwartet .failed, bekam \(gone.phase)") }
+        XCTAssertEqual(calls().filter { $0.hasPrefix("GET") }.count, 1)
+    }
+
     /// Antwortet der Job dauerhaft „running", greift der Deckel — sonst hinge
     /// der Banner für immer im Spinner.
     func testPollCapEndsWithTimeout() async throws {

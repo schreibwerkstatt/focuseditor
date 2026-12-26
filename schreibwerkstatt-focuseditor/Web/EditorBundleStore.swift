@@ -29,11 +29,12 @@
 //
 
 import Foundation
-import Combine
+import Observation
 import os
 
+@Observable
 @MainActor
-final class EditorBundleStore: ObservableObject {
+final class EditorBundleStore {
 
     enum BundleState: Equatable {
         case idle          // noch nichts versucht
@@ -42,19 +43,19 @@ final class EditorBundleStore: ObservableObject {
         case failed(String) // kein Cache UND Download fehlgeschlagen
     }
 
-    @Published private(set) var state: BundleState = .idle
+    private(set) var state: BundleState = .idle
     /// Quell-Commit des aktuell gecachten Bundles (aus dem Manifest) — für die
     /// Versionsanzeige in den Einstellungen. `nil` ohne Cache.
-    @Published private(set) var sourceCommit: String?
+    private(set) var sourceCommit: String?
     /// Läuft gerade ein manueller Update-Check? (Spinner in den Einstellungen.)
-    @Published private(set) var isCheckingUpdate = false
+    private(set) var isCheckingUpdate = false
     /// Der Server liefert einen Editor-Major, den diese Schale nicht kann — erst
     /// ein App-Update hilft. Bis dahin läuft das gecachte Bundle weiter. Fällt
     /// zurück, sobald der Server wieder ein Bundle (oder 304) liefert.
-    @Published private(set) var appUpdateRequired = false
+    private(set) var appUpdateRequired = false
     /// Banner „App-Update nötig" über der Schreibfläche; schliessbar, ohne dass
     /// `appUpdateRequired` (Hinweis in den Einstellungen) verschwindet.
-    @Published private(set) var showsAppUpdateNotice = false
+    private(set) var showsAppUpdateNotice = false
 
     /// Majors des Bundle-Vertrags (contract/version.json → `editorApi`), die
     /// diese Schale bedienen kann. EINE Stelle für den `X-Editor-Api`-Header und
@@ -83,7 +84,7 @@ final class EditorBundleStore: ObservableObject {
     private let bundlePath = "/content/editor-bundle.zip"
 
     /// Verhindert parallele Refreshes (mehrfaches `ensureReady` aus der View).
-    private var isRefreshing = false
+    @ObservationIgnored private var isRefreshing = false
 
     /// `baseDirectory` überschreibt die Application-Support-Wurzel — nur für
     /// Tests, damit die OTA-Fehlerpfade (kaputtes ZIP, 304, abgebrochener
@@ -206,7 +207,7 @@ final class EditorBundleStore: ObservableObject {
                 // Bundle unverändert. Den Live-Cache NICHT anfassen — die
                 // index.html-Glue-Regeneration passiert beim Start (s. `init`),
                 // nicht mitten in der Session.
-                state = hasCache ? .ready : .failed("Server meldet 304, aber kein lokaler Cache.")
+                state = hasCache ? .ready : .failed(t("bundle.error.noCache"))
                 return
             }
 
@@ -411,7 +412,7 @@ final class EditorBundleStore: ObservableObject {
     }
 
     private static func describe(_ error: Error) -> String {
-        (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+        error.userMessage
     }
 }
 
@@ -430,9 +431,9 @@ nonisolated enum BundleStager {
 
         var errorDescription: String? {
             switch self {
-            case .missingManifest:          return "Editor-Bundle ohne bundle-manifest.json"
-            case .invalidManifest(let why): return "Editor-Bundle: Manifest unlesbar (\(why))"
-            case .missingFile(let path):    return "Editor-Bundle: im Manifest genannte Datei fehlt (\(path))"
+            case .missingManifest:          return t("bundle.error.noManifest")
+            case .invalidManifest(let why): return t("bundle.error.badManifest", ["detail": why])
+            case .missingFile(let path):    return t("bundle.error.missingFile", ["file": path])
             }
         }
     }

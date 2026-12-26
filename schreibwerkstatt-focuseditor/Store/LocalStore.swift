@@ -2,19 +2,22 @@
 //  LocalStore.swift
 //  schreibwerkstatt-focuseditor
 //
-//  Lokaler Spiegel der Seiten — das Fundament des Offline-Kerns.
-//  Jeder Save geht ZUERST hierher (local-first), erst danach in die Outbox
-//  und bei Konnektivität an den Server (siehe Sync/, noch nicht implementiert).
+//  Lokaler Spiegel der Seiten — das Fundament des Offline-Kerns: Datentypen und
+//  Protokoll. Jeder Save geht ZUERST hierher (local-first), erst danach über die
+//  Outbox an den Server (Sync/).
 //
-//  HINWEIS: Dies ist ein Platzhalter VOR GRDB. Persistenz läuft vorerst über
-//  einen JSON-Snapshot im Application-Support-Verzeichnis. Das `LocalStore`-
-//  Protokoll ist die Kopplungsschicht — die GRDB/SQLite-Implementierung (laut
-//  CLAUDE.md) ersetzt später `InMemoryLocalStore`, ohne dass Bridge oder Shell
-//  angefasst werden müssen.
+//  Zwei Implementierungen: `GRDBLocalStore` (SQLite, der Normalfall) und
+//  `InMemoryLocalStore` (Ersatzspeicher, wenn sich die Datenbank nicht öffnen
+//  lässt).
+//
+//  Die Push-Basis einer Seite (`SyncBase`: exakte Server-ISO + Merge-Ancestor)
+//  liegt HIER und nicht im Sync-Zustand: nur so ändern sich Text, Outbox und
+//  Basis in EINER Transaktion. Lägen sie getrennt, zeigte die Basis nach einem
+//  Absturz oder Schreibfehler auf einen Stand, den der Spiegel nicht hat — und
+//  der nächste Push überschriebe den Server ohne 409.
 //
 
 import Foundation
-import OSLog
 
 /// Eine Seite im lokalen Spiegel. `updatedAt` ist ein Epoch-Millis-Zeitstempel
 /// (Double) — passt 1:1 zu `Date.now()` in der WebView und zur Sync-Basis.
@@ -130,11 +133,39 @@ nonisolated extension OutboxEntry {
     }
 }
 
-/// Kopplungsschicht zum lokalen Speicher. Bridge und Shell sprechen nur dieses
-/// Protokoll — die konkrete Engine (vorerst In-Memory/JSON, später GRDB) ist
-/// austauschbar.
+/// Server-Stempel eines Stands. `iso` geht unverändert als `expected_updated_at`
+/// zurück (der Server vergleicht den String), `millis` ist die lokale Einheit.
+nonisolated struct ServerStamp: Equatable, Sendable {
+    var iso: String
+    var millis: Double
+}
+
+/// Server-Stand einer Seite, wie Pull, Nachladen und Anlegen ihn liefern. `nil`
+/// bei Name/Buch/Kapitel lässt den vorhandenen Wert stehen.
+nonisolated struct ServerPage: Equatable, Sendable {
+    var id: String
+    var html: String
+    var pageName: String?
+    var bookId: Int?
+    var chapterId: Int?
+    var stamp: ServerStamp
+}
+
+/// Basis des nächsten Pushs: exakte Server-ISO und das zugehörige Server-HTML
+/// (gemeinsamer Vorfahr des 3-Wege-Merge bei 409). `iso == nil` = nicht pushbar,
+/// `ancestor == nil` = kein 3-Wege-Merge möglich → Konflikt-UI.
+nonisolated struct SyncBase: Codable, Equatable, Sendable {
+    var iso: String?
+    var ancestor: String?
+}
+
+/// Kopplungsschicht zum lokalen Speicher. Bridge, Sync und Shell sprechen nur
+/// dieses Protokoll. Jede schreibende Methode ist EINE Transaktion.
 @MainActor
 protocol LocalStore: AnyObject {
+
+    // MARK: Lesen
+
     /// Liefert eine Seite, oder `nil` wenn unbekannt.
     func page(id: String) async throws -> StoredPage?
     /// Seitenliste (ohne HTML-Body — schlanke Übersicht). `bookId == nil`
@@ -154,83 +185,97 @@ protocol LocalStore: AnyObject {
     /// des Buchs auf einmal ab.
     func pageStats(bookId: Int?) async throws -> [String: PageStats]
 
-    /// Schreibt eine Seite lokal UND legt einen Outbox-Eintrag an (local-first).
-    /// Liefert die gespeicherte Seite mit neuem `updatedAt` zurück.
-    func save(id: String, html: String, baseUpdatedAt: Double?) async throws -> StoredPage
-    /// Noch nicht gepushte Outbox-Einträge (für die spätere SyncEngine).
-    func pendingOutbox() async throws -> [OutboxEntry]
+    // MARK: Outbox
 
-    /// Quittiert einen erfolgreichen Push: entfernt den Outbox-Eintrag und setzt
-    /// die lokale Server-Basis der Seite auf `serverUpdatedAtMillis` — aber nur,
-    /// wenn der Eintrag seit `queuedAt` nicht erneut geändert wurde. Beides
-    /// (Match-Prüfung + Löschen + Basis-Update) läuft in EINER Transaktion.
-    /// Rückgabe: `true`, wenn tatsächlich quittiert wurde; `false`, wenn
-    /// zwischenzeitlich ein neuerer Eintrag entstand (oder keiner vorlag) — dann
-    /// bleibt Basis UND Eintrag unangetastet, der Aufrufer darf die Server-Basis
-    /// NICHT vorrücken (Datenverlust-Schutz: die neuere lokale Änderung trägt eine
-    /// andere Basis und muss separat gepusht werden).
-    @discardableResult
-    func markPushed(id: String, queuedAt: Double, serverUpdatedAtMillis: Double) async throws -> Bool
+    /// Schreibt eine Seite lokal UND legt einen Outbox-Eintrag an (local-first).
+    /// Liefert die gespeicherte Seite mit neuem `updatedAt` zurück. Inhaltsgleich
+    /// zum gespeicherten Stand → nichts geschrieben, die Seite unverändert zurück.
+    func save(id: String, html: String, baseUpdatedAt: Double?) async throws -> StoredPage
+    /// Übernimmt einen Text aus der Notablage (`TextRescue`): Seite, Outbox-Eintrag
+    /// und die MITGEBRACHTE Basis, auch wenn der Spiegel schon eine jüngere hat —
+    /// nur so merged der Push, statt den jüngeren Server-Stand zu überschreiben.
+    /// No-op, wenn der Text überholt ist (`RescuedText.isObsolete`).
+    func restore(_ text: RescuedText) async throws
+    /// Noch nicht gepushte Einträge samt Text, älteste zuerst. Nur für den Push —
+    /// wer bloss wissen will, OB etwas offen ist, fragt die schlanken Varianten.
+    func pendingOutbox() async throws -> [OutboxEntry]
+    func outboxEntry(id: String) async throws -> OutboxEntry?
+    func pendingPageIds() async throws -> Set<String>
+    func pendingCount() async throws -> Int
 
     /// Vermerkt die `saveId` des Eintrags als gesendet (`OutboxEntry.markingSent`)
     /// — VOR dem PUT. Liefert den aktualisierten Eintrag; `nil`, wenn er seit
     /// `queuedAt` ersetzt wurde (dann geht der Nachfolger beim nächsten Tick raus).
     func markSaveIdSent(pageId: String, queuedAt: Double) async throws -> OutboxEntry?
-
     /// Entfernt Kennungen aus den unbestätigten des AKTUELLEN Eintrags (egal ob
     /// inzwischen ersetzt — der Nachfolger hat sie geerbt): nach einem 4xx (der
-    /// Server hat nicht geschrieben) oder einer Antwort, die sie bestätigt hat.
+    /// Server hat nicht geschrieben).
     func forgetSaveIds(_ ids: [String], pageId: String) async throws
 
-    /// Schreibt eine vom Server gezogene Seite in den Spiegel, OHNE einen
-    /// Outbox-Eintrag zu erzeugen (Pull ist keine lokale Änderung). Setzt
-    /// `updatedAt` und `baseUpdatedAt` auf den Server-Stand.
-    func applyServerPage(id: String, html: String, pageName: String?, bookId: Int?, chapterId: Int?, serverUpdatedAtMillis: Double) async throws
-
-    /// Wie `applyServerPage`, aber datenverlust-sicher gegen ein TOCTOU-Rennen:
-    /// schreibt den Server-Stand NUR, wenn KEIN Outbox-Eintrag für die Seite
-    /// vorliegt (also keine lokal ungepushte Änderung). Outbox-Check und Write
-    /// laufen in DERSELBEN Transaktion — schliesst das Fenster, in dem zwischen
-    /// dem Lesen der Outbox-Liste und diesem Write ein lokaler Save einging.
-    /// Rückgabe: `true` = Server-Stand übernommen; `false` = wegen vorliegender
-    /// Outbox übersprungen (der Push/409-Merge löst die Divergenz auf).
+    /// Quittiert einen erfolgreichen Push: der Server hält jetzt GENAU
+    /// `entry.html` unter `stamp` → das wird die Basis. Der Outbox-Eintrag fällt
+    /// weg, wenn er seit dem Senden unverändert ist.
+    ///
+    /// `false` = der Nutzer hat während des PUT weitergeschrieben. Der Nachfolger
+    /// bleibt und verliert nur die bestätigten Save-Kennungen; die Basis rückt
+    /// trotzdem vor, denn er schreibt `entry.html` fort. Bliebe sie alt, liefe der
+    /// nächste Push in ein 409 gegen den eigenen Text — ein Konflikt mit sich selbst.
     @discardableResult
-    func applyServerPageIfClean(id: String, html: String, pageName: String?, bookId: Int?, chapterId: Int?, serverUpdatedAtMillis: Double) async throws -> Bool
+    func markPushed(_ entry: OutboxEntry, stamp: ServerStamp) async throws -> Bool
 
-    /// Übernimmt das Ergebnis eines erfolgreich gepushten Auto-Merges: schreibt
-    /// `html` als Server-Stand in den Spiegel UND quittiert den Outbox-Eintrag —
-    /// beides nur, wenn der Eintrag seit `queuedAt` unverändert ist, in EINER
-    /// Transaktion. `false` = inzwischen ein neuerer lokaler Save: dann bleiben
-    /// Seitenzeile und Eintrag unangetastet (der neuere Stand darf nicht vom
-    /// Merge-Ergebnis überschrieben werden, das seine jüngsten Zeichen nicht kennt).
+    /// Übernimmt das Ergebnis eines gepushten Merges: `html` wird Seiteninhalt und
+    /// Basis, der Outbox-Eintrag fällt weg — nur, wenn er unverändert ist.
+    ///
+    /// `false` = inzwischen ein neuerer Save. Seite und Eintrag bleiben, der
+    /// Ancestor wird `entry.html` (das schreibt der neue Eintrag fort), und die ISO
+    /// bleibt ALT: der nächste Push läuft in ein 409 und merged nur noch die
+    /// jüngsten Zeichen gegen den schon gemergten Server-Stand.
     @discardableResult
-    func applyMergedPush(id: String, html: String, queuedAt: Double, serverUpdatedAtMillis: Double) async throws -> Bool
+    func applyMergedPush(_ entry: OutboxEntry, html: String, stamp: ServerStamp) async throws -> Bool
 
-    /// Löscht die Seite (wie `deletePage`), aber nur, wenn KEIN Outbox-Eintrag
-    /// vorliegt — Prüfung und Löschen in EINER Transaktion. `false` = lokale
-    /// ungepushte Änderung vorhanden, nichts gelöscht.
+    // MARK: Server-Stand übernehmen
+
+    /// Schreibt einen Server-Stand samt Basis, OHNE Outbox-Eintrag (keine lokale
+    /// Änderung) und OHNE Rücksicht auf eine offene Outbox. Nur für neue Seiten —
+    /// der Pull nimmt `applyServerPageIfClean`.
+    func applyServerPage(_ page: ServerPage) async throws
+    /// Wie `applyServerPage`, aber NUR, wenn kein Outbox-Eintrag vorliegt.
+    /// `false` = lokal ungepusht, nichts geschrieben (Push/409-Merge klärt es).
+    @discardableResult
+    func applyServerPageIfClean(_ page: ServerPage) async throws -> Bool
+    /// „Server-Stand übernehmen": ersetzt die Seite und verwirft den Outbox-Eintrag
+    /// `queuedAt` (`nil` = es lag keiner vor). `false`, wenn dort inzwischen ein
+    /// anderer liegt — dann ist nichts geändert, der jüngere Text bleibt.
+    func adoptServerPage(_ page: ServerPage, replacing queuedAt: Double?) async throws -> Bool
+    /// Neuer Name nach einem Umbenennen am Server. Fasst den Text nie an. Der
+    /// Rename hat `updated_at` bewegt: die Basis zieht nach, aber nur, wenn der
+    /// Server-Text (`serverHtml`) noch unser Ancestor ist. Hat ihn inzwischen
+    /// jemand geändert, bleibt sie alt → 409 und Merge statt Überschreiben.
+    func renamePage(id: String, name: String, stamp: ServerStamp, serverHtml: String?) async throws
+
+    // MARK: Push-Basis
+
+    func syncBase(id: String) async throws -> SyncBase
+    /// ISO-Basen mehrerer Seiten auf einmal (Echo-Erkennung im Pull).
+    func serverBaseISOs(ids: [String]) async throws -> [String: String]
+    /// Setzt ISO und Ancestor. No-op, wenn die Seite nicht im Spiegel liegt.
+    func setSyncBase(_ base: SyncBase, id: String) async throws
+    /// Verwirft nur die ISO (der Server kennt die Seite nicht mehr).
+    func clearServerBaseISO(id: String) async throws
+    /// Verwirft alle ISO-Basen (Voll-Pull, s. `SyncEngine.resetForFullPull`).
+    func clearAllServerBaseISOs() async throws
+    /// Einmal-Umzug aus dem alten Sync-Zustand (`SyncState`): trägt ISO bzw.
+    /// Ancestor nach, wo die Seite noch keinen Wert hat.
+    func importLegacyBases(isos: [String: String], ancestors: [String: String]) async throws
+
+    // MARK: Löschen & Zuordnung
+
+    /// Entfernt eine Seite samt Basis und Outbox-Eintrag. Der Aufrufer stellt
+    /// sicher, dass keine ungepushte Änderung verloren geht.
+    func deletePage(id: String) async throws
+    /// Wie `deletePage`, aber nur ohne Outbox-Eintrag. `false` = nichts gelöscht.
     @discardableResult
     func deletePageIfClean(id: String) async throws -> Bool
-
-    /// Merge-Ancestor der Seite: das Server-HTML der letzten bekannten Basis, also
-    /// der gemeinsame Vorfahr für den 3-Wege-Block-Merge bei 409. `nil`, solange
-    /// keiner bekannt ist (dann ist kein 3-Wege-Merge möglich → Konflikt-UI).
-    func serverBaseHtml(id: String) async throws -> String?
-
-    /// Setzt (oder löscht mit `nil`) den Merge-Ancestor der Seite. No-op, wenn die
-    /// Seite nicht im Spiegel liegt — der Ancestor hängt an der gespiegelten Seite
-    /// und wird mit ihr gelöscht.
-    ///
-    /// Bewusst ein EIGENER, schmaler Write: der Ancestor lag früher als
-    /// `serverBaseHtml`-Dictionary im `SyncState`-JSON. Dort kodierte JEDE Mutation
-    /// (auch das Zurückschreiben eines unveränderten Pull-Cursors, ~1× pro Buch pro
-    /// Tick) den kompletten Snapshot neu — gemessen 20 MB alle ~5 s bei 3096 Seiten.
-    func setServerBaseHtml(_ html: String?, id: String) async throws
-
-    /// Entfernt eine Seite aus dem Spiegel (serverseitig gelöscht, Delete-Reconcile).
-    /// Räumt einen evtl. vorhandenen Outbox-Eintrag mit weg. Der Aufrufer stellt
-    /// sicher, dass keine ungepushte/ungespeicherte Änderung verloren geht.
-    func deletePage(id: String) async throws
 
     /// IDs aller Seiten ohne Buch-Zuordnung (`bookId == nil`). So eine Seite
     /// entsteht z. B. übers Einzelseiten-Nachladen der Bridge (`/content/pages/:id`
@@ -238,10 +283,8 @@ protocol LocalStore: AnyObject {
     /// buch-skopierten Pull/Picker unsichtbar. Der Delete-Reconcile gleicht sie
     /// gegen die Buch-Trees ab und trägt das Buch via `assignBook` nach.
     func pageIdsWithoutBook() async throws -> [String]
-
     /// Trägt einer bereits gespiegelten Seite ihr Buch (+ optional Kapitel) nach —
-    /// reine Metadaten-Korrektur: HTML, `updatedAt` und `baseUpdatedAt` bleiben
-    /// unangetastet (datenverlust-sicher, auch bei dirty/ungepushten Seiten).
+    /// reine Metadaten-Korrektur, auch bei ungepushten Seiten gefahrlos.
     /// No-op, wenn die Seite (noch) nicht im Spiegel liegt.
     func assignBook(pageId: String, bookId: Int, chapterId: Int?) async throws
 
@@ -253,57 +296,10 @@ protocol LocalStore: AnyObject {
     func switchToCurrentServer() async throws
 }
 
-/// Fallbacks für Spiegel ohne eigene Transaktion (Test-Fakes): dieselbe
-/// Semantik aus den Einzel-Operationen zusammengesetzt. Die echten Stores
-/// (`GRDBLocalStore`, `InMemoryLocalStore`) überschreiben beide atomar.
 extension LocalStore {
-    @discardableResult
-    func applyMergedPush(id: String, html: String, queuedAt: Double, serverUpdatedAtMillis: Double) async throws -> Bool {
-        guard let entry = try await pendingOutbox().first(where: { $0.pageId == id }),
-              entry.queuedAt == queuedAt else { return false }
-        try await applyServerPage(id: id, html: html, pageName: nil, bookId: nil, chapterId: nil,
-                                  serverUpdatedAtMillis: serverUpdatedAtMillis)
-        return try await markPushed(id: id, queuedAt: queuedAt, serverUpdatedAtMillis: serverUpdatedAtMillis)
-    }
-
-    @discardableResult
-    func deletePageIfClean(id: String) async throws -> Bool {
-        if try await pendingOutbox().contains(where: { $0.pageId == id }) { return false }
-        try await deletePage(id: id)
-        return true
-    }
-}
-
-/// Titel-Ableitung aus dem HTML — von allen LocalStore-Implementierungen
-/// geteilt, damit In-Memory- und GRDB-Spiegel denselben Anzeigenamen erzeugen.
-/// `nonisolated`, weil GRDB die Ableitung im DB-Writer-Thread aufruft.
-nonisolated enum PageTitle {
-    /// Grobe Titel-Ableitung: erste nicht-leere Textzeile des HTML (max. 80 Zeichen).
-    static func derive(from html: String) -> String? {
-        let stripped = html.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !stripped.isEmpty else { return nil }
-        let firstLine = stripped.split(whereSeparator: \.isNewline).first.map(String.init) ?? stripped
-        return String(firstLine.prefix(80))
-    }
-}
-
-/// Klartext-Quelle für den Volltext-Index (Picker-Suche). Anders als
-/// `PageTitle.derive` OHNE Zeilen-/Längenbegrenzung — der ganze Seitentext plus
-/// der Seitenname werden indiziert. `nonisolated`, weil GRDB die Ableitung im
-/// DB-Writer-Thread aufruft. Geteilt zwischen In-Memory- und GRDB-Spiegel, damit
-/// beide denselben durchsuchbaren Text erzeugen.
-nonisolated enum PageText {
-    static func plain(html: String, pageName: String?) -> String {
-        let stripped = html
-            .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-        // Seitenname mit indizieren, damit eine reine Inhaltssuche auch den Namen
-        // abdeckt (der Picker kombiniert es ohnehin, aber so bleibt die FTS allein
-        // schon vollständig).
-        return (pageName ?? "") + " " + stripped
-    }
+    /// Merge-Ancestor allein (s. `SyncBase`).
+    func serverBaseHtml(id: String) async throws -> String? { try await syncBase(id: id).ancestor }
+    func serverBaseISO(id: String) async throws -> String? { try await syncBase(id: id).iso }
 }
 
 /// Schlanke Listenzeile (kein HTML-Body).
@@ -316,257 +312,39 @@ nonisolated struct PageSummary: Codable, Equatable, Identifiable {
     var updatedAt: Double
 
     /// Bevorzugter Anzeigename: Server-Seitenname, sonst HTML-Ableitung.
-    var displayName: String { pageName ?? title ?? "Ohne Titel" }
+    var displayName: String { pageName ?? title ?? t("picker.untitled") }
 }
 
-// MARK: - Platzhalter-Implementierung (In-Memory + JSON-Snapshot)
+// MARK: - Ersatzspeicher (In-Memory + JSON-Snapshot)
 
-/// Vorläufige Implementierung bis GRDB integriert ist. Hält alles im Speicher und
-/// schreibt nach jeder Mutation einen JSON-Snapshot. Bewusst simpel — definiert
-/// das Verhalten, nicht die endgültige Persistenz.
-@MainActor
-final class InMemoryLocalStore: LocalStore {
-    private var pages: [String: StoredPage] = [:]
-    private var outbox: [OutboxEntry] = []
-    /// Merge-Ancestor je Seite. Bewusst NUR im Speicher: dieser Store ist der
-    /// Platzhalter, produktiv läuft `GRDBLocalStore` (dort hängt der Ancestor als
-    /// Spalte an der Seite). Verlust bei Neustart heisst nur, dass ein 409 in der
-    /// Konflikt-UI landet statt still zu mergen — kein Datenverlust.
-    private var ancestors: [String: String] = [:]
+/// Dateiinhalt des Ersatzspeichers.
+nonisolated struct FallbackSnapshot: Codable {
+    static let filename = "localstore.json"
 
-    private var snapshotURL: URL
+    var pages: [StoredPage]
+    var outbox: [OutboxEntry]
+    /// Merge-Ancestor der Seiten mit offener Outbox (fehlt in Alt-Dateien).
+    var ancestors: [String: String]?
+    /// ISO-Basen aller Seiten (fehlt in Dateien von vor dem Umzug in den Spiegel —
+    /// dann kommen sie aus dem Sync-Zustand, s. `importLegacyBases`).
+    var baseISOs: [String: String]?
 
-    init() {
-        AppSupport.migrateLegacyFileIfNeeded(named: "localstore.json")
-        self.snapshotURL = AppSupport.serverDir().appendingPathComponent("localstore.json")
-        loadSnapshot()
+    static func load(from url: URL) -> FallbackSnapshot? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(FallbackSnapshot.self, from: data)
     }
 
-    /// Server-Wechsel: in-place auf den Namespace des aktuellen Servers
-    /// umschalten (Speicher leeren + Snapshot des neuen Servers laden).
-    func switchToCurrentServer() async throws {
-        AppSupport.migrateLegacyFileIfNeeded(named: "localstore.json")
-        snapshotURL = AppSupport.serverDir().appendingPathComponent("localstore.json")
-        pages = [:]
-        outbox = []
-        ancestors = [:]
-        loadSnapshot()
+    func write(to url: URL) throws {
+        try JSONEncoder().encode(self).write(to: url, options: .atomic)
     }
 
-    func page(id: String) async throws -> StoredPage? {
-        pages[id]
-    }
-
-    func list(bookId: Int?) async throws -> [PageSummary] {
-        pages.values
-            .filter { bookId == nil || $0.bookId == bookId }
-            .map { PageSummary(id: $0.id,
-                               title: $0.title,
-                               pageName: $0.pageName,
-                               bookId: $0.bookId,
-                               chapterId: $0.chapterId,
-                               updatedAt: $0.updatedAt) }
-            .sorted { $0.updatedAt > $1.updatedAt }
-    }
-
-    func save(id: String, html: String, baseUpdatedAt: Double?) async throws -> StoredPage {
-        let now = nowMillis()
-        // Basis übernehmen: explizit übergebene Basis gewinnt, sonst bisherige behalten.
-        let base = baseUpdatedAt ?? pages[id]?.baseUpdatedAt
-        let title = PageTitle.derive(from: html) ?? pages[id]?.title
-        // Buch-Zuordnung bleibt erhalten (lokaler Save ändert nur Inhalt).
-        let existing = pages[id]
-        let page = StoredPage(id: id,
-                              html: html,
-                              title: title,
-                              pageName: existing?.pageName,
-                              bookId: existing?.bookId,
-                              chapterId: existing?.chapterId,
-                              updatedAt: now,
-                              baseUpdatedAt: base)
-        pages[id] = page
-
-        // Outbox: einen Eintrag pro Seite vorhalten (jüngster Stand gewinnt).
-        let old = outbox.first { $0.pageId == id }
-        outbox.removeAll { $0.pageId == id }
-        outbox.append(.queued(pageId: id, html: html, baseUpdatedAt: base, queuedAt: now, replacing: old))
-
-        persistSnapshot()
-        return page
-    }
-
-    func searchContent(query: String, bookId: Int?) async throws -> [String] {
-        // Einfache UND-Substring-Suche über den Klartext — der In-Memory-Spiegel
-        // ist der Platzhalter; die echte FTS lebt im GRDB-Spiegel.
-        let terms = query.lowercased()
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
-        guard !terms.isEmpty else { return [] }
-        return pages.values
-            .filter { bookId == nil || $0.bookId == bookId }
-            .filter { page in
-                let hay = PageText.plain(html: page.html, pageName: page.pageName).lowercased()
-                return terms.allSatisfy { hay.contains($0) }
-            }
-            .sorted { $0.updatedAt > $1.updatedAt }
-            .map(\.id)
-    }
-
-    func pageStats(bookId: Int?) async throws -> [String: PageStats] {
-        // Platzhalter-Spiegel → beim Lesen rechnen. Der GRDB-Spiegel hält die
-        // Zählwerte als Spalten (beim Schreiben gepflegt), weil dort Tausende
-        // Seiten liegen können.
-        var out: [String: PageStats] = [:]
-        for page in pages.values where bookId == nil || page.bookId == bookId {
-            out[page.id] = PageMetrics.counts(html: page.html)
-        }
-        return out
-    }
-
-    func pendingOutbox() async throws -> [OutboxEntry] {
-        outbox
-    }
-
-    @discardableResult
-    func markPushed(id: String, queuedAt: Double, serverUpdatedAtMillis: Double) async throws -> Bool {
-        // Nur quittieren, wenn der Outbox-Eintrag unverändert seit dem Push ist.
-        guard let idx = outbox.firstIndex(where: { $0.pageId == id }),
-              outbox[idx].queuedAt == queuedAt else {
-            // Kein passender Eintrag mehr → Basis NICHT vorrücken (s. Protokoll).
-            return false
-        }
-        outbox.remove(at: idx)
-        // Server-Basis übernehmen (Inhalt/updatedAt bleiben unangetastet).
-        if var page = pages[id] {
-            page.baseUpdatedAt = serverUpdatedAtMillis
-            pages[id] = page
-        }
-        persistSnapshot()
-        return true
-    }
-
-    func markSaveIdSent(pageId: String, queuedAt: Double) async throws -> OutboxEntry? {
-        guard let idx = outbox.firstIndex(where: { $0.pageId == pageId }),
-              outbox[idx].queuedAt == queuedAt else { return nil }
-        outbox[idx] = outbox[idx].markingSent()
-        persistSnapshot()
-        return outbox[idx]
-    }
-
-    func forgetSaveIds(_ ids: [String], pageId: String) async throws {
-        guard let idx = outbox.firstIndex(where: { $0.pageId == pageId }) else { return }
-        outbox[idx] = outbox[idx].forgetting(ids)
-        persistSnapshot()
-    }
-
-    func applyServerPage(id: String, html: String, pageName: String?, bookId: Int?, chapterId: Int?, serverUpdatedAtMillis: Double) async throws {
-        applyServerPageInternal(id: id, html: html, pageName: pageName,
-                                bookId: bookId, chapterId: chapterId,
-                                serverUpdatedAtMillis: serverUpdatedAtMillis)
-        persistSnapshot()
-    }
-
-    @discardableResult
-    func applyServerPageIfClean(id: String, html: String, pageName: String?, bookId: Int?, chapterId: Int?, serverUpdatedAtMillis: Double) async throws -> Bool {
-        // Lokal ungepushte Änderung → nicht überschreiben (Datenverlust-Schutz).
-        guard !outbox.contains(where: { $0.pageId == id }) else { return false }
-        applyServerPageInternal(id: id, html: html, pageName: pageName,
-                                bookId: bookId, chapterId: chapterId,
-                                serverUpdatedAtMillis: serverUpdatedAtMillis)
-        persistSnapshot()
-        return true
-    }
-
-    @discardableResult
-    func applyMergedPush(id: String, html: String, queuedAt: Double, serverUpdatedAtMillis: Double) async throws -> Bool {
-        guard let idx = outbox.firstIndex(where: { $0.pageId == id }),
-              outbox[idx].queuedAt == queuedAt else { return false }
-        outbox.remove(at: idx)
-        applyServerPageInternal(id: id, html: html, pageName: nil, bookId: nil, chapterId: nil,
-                                serverUpdatedAtMillis: serverUpdatedAtMillis)
-        persistSnapshot()
-        return true
-    }
-
-    @discardableResult
-    func deletePageIfClean(id: String) async throws -> Bool {
-        guard !outbox.contains(where: { $0.pageId == id }) else { return false }
-        try await deletePage(id: id)
-        return true
-    }
-
-    private func applyServerPageInternal(id: String, html: String, pageName: String?, bookId: Int?, chapterId: Int?, serverUpdatedAtMillis: Double) {
-        let derived = PageTitle.derive(from: html) ?? pages[id]?.title
-        pages[id] = StoredPage(id: id,
-                               html: html,
-                               title: derived,
-                               pageName: pageName ?? pages[id]?.pageName,
-                               bookId: bookId ?? pages[id]?.bookId,
-                               chapterId: chapterId ?? pages[id]?.chapterId,
-                               updatedAt: serverUpdatedAtMillis,
-                               baseUpdatedAt: serverUpdatedAtMillis)
-    }
-
-    func serverBaseHtml(id: String) async throws -> String? {
-        ancestors[id]
-    }
-
-    func setServerBaseHtml(_ html: String?, id: String) async throws {
-        guard pages[id] != nil else { return }
-        ancestors[id] = html
-    }
-
-    func deletePage(id: String) async throws {
-        pages.removeValue(forKey: id)
-        outbox.removeAll { $0.pageId == id }
-        ancestors.removeValue(forKey: id)
-        persistSnapshot()
-    }
-
-    func pageIdsWithoutBook() async throws -> [String] {
-        pages.values.filter { $0.bookId == nil }.map(\.id)
-    }
-
-    func assignBook(pageId: String, bookId: Int, chapterId: Int?) async throws {
-        guard var page = pages[pageId] else { return }
-        page.bookId = bookId
-        if let chapterId { page.chapterId = chapterId }
-        pages[pageId] = page
-        persistSnapshot()
-    }
-
-    // MARK: Hilfen
-
-    /// Epoch-Millisekunden — gleiche Einheit wie `Date.now()` in der WebView.
-    private func nowMillis() -> Double {
-        Date().timeIntervalSince1970 * 1000
-    }
-
-    // MARK: JSON-Snapshot (Platzhalter-Persistenz)
-
-    private struct Snapshot: Codable {
-        var pages: [StoredPage]
-        var outbox: [OutboxEntry]
-    }
-
-    private func loadSnapshot() {
-        guard let data = try? Data(contentsOf: snapshotURL),
-              let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
-        pages = Dictionary(uniqueKeysWithValues: snap.pages.map { ($0.id, $0) })
-        outbox = snap.outbox
-    }
-
-    private func persistSnapshot() {
-        let snap = Snapshot(pages: Array(pages.values), outbox: outbox)
-        do {
-            let data = try JSONEncoder().encode(snap)
-            try data.write(to: snapshotURL, options: .atomic)
-        } catch {
-            // Datenverlust-Schutz: einen fehlgeschlagenen Snapshot-Write NICHT
-            // verschlucken (Platte voll/Permissions) — der local-first-Save hätte
-            // sonst „Erfolg" gemeldet, ohne dass etwas persistiert wurde.
-            AppLog.store
-                .error("Snapshot-Persistenz fehlgeschlagen: \(error.localizedDescription, privacy: .public)")
+    /// Datei auf diesen Rest kürzen; ohne offene Outbox ganz entfernen (alles
+    /// andere ist Server-Stand).
+    func replace(at url: URL) throws {
+        if outbox.isEmpty {
+            try FileManager.default.removeItem(at: url)
+        } else {
+            try write(to: url)
         }
     }
 }

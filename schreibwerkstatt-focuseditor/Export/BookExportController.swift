@@ -19,12 +19,13 @@
 //
 
 import AppKit
-import Combine
+import Observation
 import os
 import UniformTypeIdentifiers
 
+@Observable
 @MainActor
-final class BookExportController: ObservableObject {
+final class BookExportController {
 
     enum Phase: Equatable {
         case idle
@@ -35,7 +36,7 @@ final class BookExportController: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var phase: Phase = .idle
+    private(set) var phase: Phase = .idle
 
     private let api: APIClient
     private let store: any LocalStore
@@ -80,8 +81,8 @@ final class BookExportController: ObservableObject {
             }
 
             // Was nach dem Sync noch wartet, steht im Export im alten Stand.
-            let pending = (try? await store.pendingOutbox()) ?? []
-            let unsynced = Set(pending.map(\.pageId)).intersection(pageIds).count
+            let pending = (try? await store.pendingPageIds()) ?? []
+            let unsynced = Set(pending).intersection(pageIds).count
 
             guard let url = await Self.askForDestination(suggested: suggestedFilename(bookTitle: title)) else {
                 phase = .idle   // abgebrochen — kein Fehler
@@ -101,18 +102,9 @@ final class BookExportController: ObservableObject {
     /// Server-/Netzfehler auf verständliche Sätze abbilden — eine rohe
     /// Statuszeile („400 BOOK_EMPTY") hilft dem Schreibenden nicht.
     static func message(for error: Error) -> String {
-        switch error {
-        case AuthError.network:
-            return t("export.error.offline")
-        case AuthError.unauthorized, AuthError.server(status: 403, _, _):
-            return t("export.error.forbidden")
-        case AuthError.server(status: 400, code: "BOOK_EMPTY", _):
-            return t("export.error.empty")
-        case AuthError.server(status: 404, _, _):
-            return t("export.error.notFound")
-        default:
-            return t("export.error.generic")
-        }
+        if case AuthError.server(status: 400, code: "BOOK_EMPTY", _) = error { return t("export.error.empty") }
+        return error.userMessage(offline: t("export.error.offline"), forbidden: t("export.error.forbidden"),
+                                 notFound: t("export.error.notFound"), otherwise: t("export.error.generic"))
     }
 
     /// Dateiname-Vorschlag: Buchtitel, entschärft für das Dateisystem.

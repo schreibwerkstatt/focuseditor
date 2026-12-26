@@ -68,10 +68,11 @@ struct ToolbarWidthKey: PreferenceKey {
 /// in der Leiste, damit die häufig gewechselte Einstellung auch im Vollbild ohne
 /// Umweg übers Menü erreichbar bleibt. Stiltreu zum `ToolbarIconButton`.
 struct FocusMenuButton: View {
-    @EnvironmentObject private var focus: FocusController
+    @Environment(FocusController.self) private var focus
     @State private var hovering = false
 
     var body: some View {
+        @Bindable var focus = focus
         Menu {
             Picker(t("menu.focus"), selection: $focus.granularity) {
                 ForEach(FocusGranularity.allCases) { g in
@@ -102,7 +103,7 @@ struct FocusMenuButton: View {
 /// Inline-Knopf für Hell/Dunkel/System (Direktwahl per Häkchen-Picker). Das Icon
 /// spiegelt den aktiven Modus, damit der Zustand ohne Öffnen ablesbar ist.
 struct AppearanceMenuButton: View {
-    @EnvironmentObject private var appearance: AppearanceController
+    @Environment(AppearanceController.self) private var appearance
     @State private var hovering = false
 
     private var icon: String {
@@ -114,6 +115,7 @@ struct AppearanceMenuButton: View {
     }
 
     var body: some View {
+        @Bindable var appearance = appearance
         Menu {
             Picker(t("menu.appearance"), selection: $appearance.mode) {
                 ForEach(AppearanceMode.allCases) { mode in

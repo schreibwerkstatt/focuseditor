@@ -11,8 +11,7 @@
 import SwiftUI
 
 struct LoginView: View {
-    @EnvironmentObject private var auth: AuthStore
-    @EnvironmentObject private var loc: LocalizationController
+    @Environment(AuthStore.self) private var auth
     @Environment(\.openURL) private var openURL
 
     @State private var serverURL: String = ServerConfig.baseURLString
@@ -315,6 +314,5 @@ struct LoginView: View {
 
 #Preview {
     LoginView()
-        .environmentObject(AuthStore())
-        .environmentObject(LocalizationController())
+        .environment(AuthStore())
 }

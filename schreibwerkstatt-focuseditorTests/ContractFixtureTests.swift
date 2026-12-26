@@ -39,6 +39,31 @@ final class ContractFixtureTests: XCTestCase {
             "device-ping": "Android: Buch-Präsenz POST …/device-ping",
             "research-create": "Android: Recherche teilen POST /research",
             "research-list": "Android: GET /research",
+            "ideen-board": "Android: GET /ideen/board",
+            "idee-create": "Android: POST /ideen",
+            "idee-create-replay": "Android: POST /ideen (Idempotency-Key)",
+            "idee-create-source": "Android: POST /ideen mit Herkunft",
+            "idee-create-source-duplicate": "Android: POST /ideen, Befund schon festgehalten",
+            "idee-create-source-invalid": "Android: POST /ideen, unbekannte Herkunft",
+            "idee-content-too-long": "Android: POST /ideen, 400",
+            "idee-create-due": "Android: POST /ideen mit Fälligkeit",
+            "idee-create-due-invalid": "Android: POST /ideen, ungültige Fälligkeit, 400",
+            "idee-due-set": "Android: PATCH /ideen/{id}, Fälligkeit setzen",
+            "idee-due-clear": "Android: PATCH /ideen/{id}, Fälligkeit entfernen",
+            "idee-due-invalid": "Android: PATCH /ideen/{id}, ungültige Fälligkeit, 400",
+            "idee-update": "Android: PATCH /ideen/{id}",
+            "idee-delete": "Android: DELETE /ideen/{id}",
+            "idee-not-found": "Android: /ideen/{id}, 404",
+            "research-board": "Android: GET /research?view=board",
+            "research-board-forbidden": "Android: GET /research?view=board, 403",
+            "research-create-keyed": "Android: POST /research (Idempotency-Key)",
+            "research-create-replay": "Android: POST /research, Wiederholung",
+            "research-create-leer": "Android: POST /research, leeres Fundstück",
+            "research-duplicate": "Android: POST /research, 409",
+            "research-image": "Android: POST /research/{id}/image",
+            "research-image-invalid": "Android: POST /research/{id}/image, 400",
+            "research-scrape": "Android: POST /research/{id}/scrape",
+            "research-scrape-empty": "Android: POST /research/{id}/scrape, 422",
             // Fall, den der Mac nie erzeugt:
             "push-empty": "Mac sendet nie einen leeren Push-Body (PushRequest trägt immer html)",
         ]
@@ -71,6 +96,9 @@ final class ContractFixtureTests: XCTestCase {
             },
             "sync-delta": { f in
                 let resp = try self.decode(BookSyncResponse.self, f)
+                let deleted = try XCTUnwrap(resp.deleted?.first)
+                XCTAssertNotNil(deleted.deleted_at.flatMap { ISOTime.millis($0) })
+                XCTAssertEqual(resp.deleted_has_more, false)
                 XCTAssertFalse(resp.has_more)
                 XCTAssertGreaterThan(resp.cursor.since_id, 0)
                 XCTAssertNotNil(resp.cursor.since)
@@ -96,6 +124,13 @@ final class ContractFixtureTests: XCTestCase {
             "push-merged": { f in
                 let resp = try self.decode(PushResponse.self, f)
                 XCTAssertEqual(resp.merged, true)
+            },
+            // Der Mac schickt am Merge-Push keine Kennung; dekodieren muss es trotzdem.
+            "push-merged-replay": { f in
+                let resp = try self.decode(PushResponse.self, f)
+                XCTAssertEqual(resp.save_match, "replay")
+                XCTAssertEqual(resp.merged, true)
+                XCTAssertNotNil(resp.html)
             },
             "rename": { f in
                 let resp = try self.decode(PushResponse.self, f)
@@ -139,8 +174,18 @@ final class ContractFixtureTests: XCTestCase {
                 let detail = try self.decode(RevisionDetailResponse.self, f)
                 XCTAssertNotNil(detail.revision.body_html)
             },
-            // Restore läuft über `sendVoid`; danach zieht der Sync den Stand.
-            "revision-restore": { f in XCTAssertEqual(f.status, 200) },
+            // Danach zieht der Sync den Stand; gelesen wird nur `unchanged`.
+            "revision-restore": { f in
+                XCTAssertNil(try self.decode(RevisionRestoreResponse.self, f).unchanged)
+            },
+            // Seit dem gesehenen Stand geändert → Rückfrage; gelesen wird der Status.
+            "revision-restore-conflict": { f in
+                XCTAssertEqual(f.status, 409)
+                XCTAssertEqual(try self.decode(ConflictBody.self, f).error_code, "PAGE_CONFLICT")
+                let sent = try APIClient.makeEncoder().encode(RevisionRestoreRequest(expected_updated_at: "x"))
+                let keys = try XCTUnwrap(JSONSerialization.jsonObject(with: sent) as? [String: Any]).keys
+                XCTAssertEqual(Set(keys), Set(self.requestBody(f).keys))
+            },
 
             // ── Jobs (Lektorat, KI-Synonyme) ────────────────────────────────
             "job-check-create": { f in
@@ -316,6 +361,41 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertEqual(sent["base_html"] as? String, "<p data-bid=\"b1\">alt</p>")
         let schemaKeys = try openAPIRequestProperties(path: "/content/pages/{page_id}", method: "put")
         XCTAssertTrue(schemaKeys.contains("base_html"), "openapi.json kennt `base_html` am Push nicht")
+    }
+
+    /// KI-Synonyme: alle gesendeten Keys (inkl. `wort_offset`, api 9) im Vertrag.
+    func testSynonymJobRequestKeysAreInTheContract() throws {
+        let req = SynonymJobRequest(wort: "arm", satz: "Er ist arm, sehr arm.", wort_offset: 17,
+                                    book_id: 1, page_id: "2")
+        let encoded = try APIClient.makeEncoder().encode(req)
+        let sent = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(sent["wort_offset"] as? Int, 17)
+        let schemaKeys = try openAPIRequestProperties(path: "/jobs/synonym", method: "post")
+        XCTAssertTrue(Set(sent.keys).isSubset(of: schemaKeys),
+                      "nicht im Vertrag: \(Set(sent.keys).subtracting(schemaKeys).sorted())")
+    }
+
+    /// Jede Revisions-Herkunft, die der Vertrag nennt, ist beschriftet — eine
+    /// neue fällt hier auf, statt roh in der Liste zu stehen.
+    func testEveryContractRevisionSourceHasALabel() throws {
+        let data = try Data(contentsOf: Self.contractDir.appendingPathComponent("openapi.json"))
+        let spec = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let schemas = (spec["components"] as? [String: Any])?["schemas"] as? [String: Any]
+        let props = (schemas?["Revision"] as? [String: Any])?["properties"] as? [String: Any]
+        let text = try XCTUnwrap((props?["source"] as? [String: Any])?["description"] as? String)
+        // Form: «focus | main | … | merge. Unbekannter Wert → roh anzeigen.»
+        let sources = try XCTUnwrap(text.components(separatedBy: ".").first)
+            .components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        XCTAssertGreaterThan(sources.count, 5, "Aufzählung nicht mehr lesbar: \(text)")
+        for source in sources {
+            XCTAssertNotEqual(try revision(source: source).originLabel, source, "\(source) ohne Beschriftung")
+        }
+        XCTAssertEqual(try revision(source: "zukunft").originLabel, "zukunft", "Unbekanntes bleibt roh")
+    }
+
+    private func revision(source: String) throws -> PageRevision {
+        let json = try JSONSerialization.data(withJSONObject: ["id": 1, "page_id": 2, "source": source])
+        return try APIClient.makeDecoder().decode(PageRevision.self, from: json)
     }
 
     // MARK: - Laden

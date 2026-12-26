@@ -14,7 +14,7 @@
 import SwiftUI
 
 struct BookExportBanner: View {
-    @EnvironmentObject private var export: BookExportController
+    @Environment(BookExportController.self) private var export
 
     var body: some View {
         NoticeBanner(

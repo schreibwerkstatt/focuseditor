@@ -28,12 +28,28 @@ enum SignOutConfirmation {
         alert.buttons.first?.hasDestructiveAction = true
 
         let handle: (NSApplication.ModalResponse) -> Void = { response in
-            if response == .alertFirstButtonReturn { auth.signOut() }
+            if response == .alertFirstButtonReturn { Task { await perform(auth) } }
         }
         if let window = NSApp.keyWindow ?? NSApp.mainWindow, window.attachedSheet == nil {
             alert.beginSheetModal(for: window, completionHandler: handle)
         } else {
             handle(alert.runModal())
+        }
+    }
+
+    /// Meldet ab (Rückfrage ist schon erfolgt) und sagt es, wenn der offene
+    /// Abschnitt sich nicht sichern liess und die Anmeldung darum besteht.
+    static func perform(_ auth: AuthStore) async {
+        guard await !auth.signOut() else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = t("settings.account.signOutFailedTitle")
+        alert.informativeText = t("settings.account.signOutFailedMessage")
+        alert.addButton(withTitle: t("general.close"))
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow, window.attachedSheet == nil {
+            await alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
         }
     }
 }

@@ -17,30 +17,31 @@
 //
 
 import Foundation
-import Combine
+import Observation
 import OSLog
 
+@Observable
 @MainActor
-final class LibraryStore: ObservableObject {
-    @Published private(set) var books: [BookDTO] = []
-    @Published private(set) var activeBookId: Int? {
+final class LibraryStore {
+    private(set) var books: [BookDTO] = []
+    private(set) var activeBookId: Int? {
         didSet {
             guard activeBookId != oldValue else { return }
             onWritingContextChange?(activeBookId, openPageId != nil)
         }
     }
-    @Published private(set) var pages: [PagePickerRow] = []
+    private(set) var pages: [PagePickerRow] = []
     /// Zählwerte (Zeichen/Wörter) je Seiten-ID des aktiven Buchs — aus dem lokalen
     /// Spiegel, weil der Server-Tree keine liefert. Speist die Zahl an der
     /// Picker-Zeile und die Summenzeile. Eine Seite, deren Inhalt nie gepullt
     /// wurde, FEHLT hier bewusst (der Picker zeigt „—" statt einer erfundenen 0).
-    @Published private(set) var pageStats: [Int: PageStats] = [:]
+    private(set) var pageStats: [Int: PageStats] = [:]
     /// Seiten mit offenem Outbox-Eintrag (lokal geändert, noch nicht am Server) —
     /// treibt den dezenten Punkt an der Picker-Zeile („ist mein Text schon drüben?").
-    @Published private(set) var unsavedPageIds: Set<Int> = []
+    private(set) var unsavedPageIds: Set<Int> = []
     /// Aktuell im Editor geöffnete Seite (von der Bridge gemeldet bzw. per Picker
     /// gewählt) — treibt die Seiten-Anzeige in der Toolbar.
-    @Published private(set) var openPageId: Int? {
+    private(set) var openPageId: Int? {
         didSet {
             guard openPageId != oldValue else { return }
             onWritingContextChange?(activeBookId, openPageId != nil)
@@ -49,38 +50,46 @@ final class LibraryStore: ObservableObject {
     /// Meldet Änderungen am „wo schreibt der Nutzer"-Kontext (aktives Buch + ob
     /// eine Seite offen ist) — Grundlage fürs Schreibzeit-Tracking
     /// ([WritingTimeTracker](../Writing/WritingTimeTracker.swift)). Bewusst ein
-    /// schlichter Callback wie `bridge.onStats`/`onOpenPageChange` (kein Combine-
+    /// schlichter Callback wie `bridge.onStats`/`onOpenPageChange` (kein Publisher-
     /// Sink — das Projekt verdrahtet Stores durchweg über Callbacks).
-    var onWritingContextChange: ((_ bookId: Int?, _ hasOpenPage: Bool) -> Void)?
+    @ObservationIgnored var onWritingContextChange: ((_ bookId: Int?, _ hasOpenPage: Bool) -> Void)?
     /// Hat die offene Seite ungespeicherte (lokale) Änderungen? Treibt den
     /// Save-Indikator in der Toolbar (von der Bridge via `editorState` gemeldet).
-    @Published private(set) var openPageDirty = false
+    private(set) var openPageDirty = false
     /// Zähler, der hochzählt, wenn die View den Seiten-Picker öffnen soll —
     /// beim echten Buchwechsel und beim bewussten Schliessen der Seite (damit der
     /// Nutzer direkt die nächste Seite wählt). Reines Event-Signal, kein Zustand.
-    @Published private(set) var pickerOpenRequest = 0
+    private(set) var pickerOpenRequest = 0
+    /// Buch, von dem ein laufender Wechsel ausging — das der noch offenen Seite.
+    /// Bei A→B→C bleibt es A: lässt sich die Seite nicht sichern, geht es dorthin
+    /// zurück und nicht nach B, dessen Seiten nie offen waren.
+    @ObservationIgnored private var switchOrigin: Int?
     /// Läuft ein echter Buchwechsel (offene Seite geschlossen, Seiten des neuen
     /// Buchs werden geladen)? Treibt den zentrierten Lade-Donut und blendet den
     /// Picker so lange aus — er öffnet erst wieder, wenn die Seiten geladen sind.
-    @Published private(set) var isSwitchingBook = false
-    @Published private(set) var isLoadingBooks = false
-    @Published private(set) var isLoadingPages = false
+    private(set) var isSwitchingBook = false
+    private(set) var isLoadingBooks = false
+    private(set) var isLoadingPages = false
     /// Wurde die Bücherliste schon mindestens einmal (erfolgreich) geladen?
     /// Unterscheidet „lädt noch / unbekannt" von „geladen, aber leer" — nur im
     /// zweiten Fall zeigt der Editor-Host den „keine Bücher"-Hinweis statt der
     /// generischen Leerfläche (sonst blitzte er beim Start kurz auf).
-    @Published private(set) var booksLoaded = false
-    @Published var lastError: String?
+    private(set) var booksLoaded = false
+    var lastError: String?
     /// Meldung eines fehlgeschlagenen LOKALEN Saves (Platte voll / DB-Fehler) —
     /// treibt einen sichtbaren Warn-Banner über dem Editor. `nil` = kein Fehler.
     /// Wird vom nächsten erfolgreichen Save automatisch wieder gelöst. Über die
     /// Bridge (`onSaveResult`) in `AppCore` gespeist.
-    @Published var saveError: String?
+    var saveError: String?
+    /// Abschnitt, der sich nicht öffnen liess, weil sein Text nie auf dieses
+    /// Gerät geladen wurde (offline) — treibt einen Hinweis über der Schreibfläche.
+    /// Trägt den Anzeigenamen; `nil` = kein Hinweis.
+    private(set) var unavailablePageName: String?
     /// Zuletzt gemeldetes Widerrufen/Wiederherstellen im Editor (⌘Z / ⌘⇧Z) mit
     /// nennenswertem Umfang — treibt einen kurzen Hinweis über der Schreibfläche.
     /// `nil` = kein Hinweis offen. Über die Bridge (`onHistoryEdit`) in `AppCore`
     /// gespeist. Reiner Anzeige-Zustand; Inhalte bleiben unangetastet.
-    @Published var historyNotice: HistoryNotice?
+    var historyNotice: HistoryNotice?
 
     /// Ein gemeldetes Widerrufen/Wiederherstellen (⌘Z / ⌘⇧Z) für den Hinweis
     /// über der Schreibfläche. `id` macht den Auto-Ausblender eindeutig, damit
@@ -96,9 +105,9 @@ final class LibraryStore: ObservableObject {
     /// Ab diesem Umfang lohnt der Hinweis (kleinere Korrekturen bleiben still).
     private static let minNoticeChars = 40
     /// So lange bleibt der Hinweis stehen, wenn ihn niemand schliesst.
-    private static let noticeSeconds = 9.0
+    private static let noticeDuration: Duration = .seconds(9)
     /// Auto-Ausblender des offenen Hinweises.
-    private var noticeTask: Task<Void, Never>?
+    @ObservationIgnored private var noticeTask: Task<Void, Never>?
 
     private let content: ContentAPI
     private let store: any LocalStore
@@ -138,6 +147,9 @@ final class LibraryStore: ObservableObject {
             let newValue = pageId.flatMap(Int.init)
             if self.openPageId != newValue { self.openPageId = newValue }
         }
+        bridge.onOpenRefused = { [weak self] pageId, reason in
+            self?.handleOpenRefused(pageId: pageId, reason: reason)
+        }
         // Dirty-Zustand der offenen Seite → Save-Indikator in der Toolbar.
         bridge.onOpenDirtyChange = { [weak self] dirty in
             guard let self else { return }
@@ -174,11 +186,14 @@ final class LibraryStore: ObservableObject {
     /// `nil`, wenn nie eine Seite geöffnet wurde oder sie nicht (mehr) im aktiven
     /// Buch liegt.
     var lastOpenPageRow: PagePickerRow? {
+        // UserDefaults meldet der Beobachtung nichts — die offene Seite schon, und
+        // mit ihr wechselt der gemerkte Wert.
+        _ = openPageId
         // Buch-skopierte Erinnerung (pro aktivem Buch), Fallback auf den globalen
         // Legacy-Wert — beide werden gegen die Seitenliste des aktiven Buchs
         // aufgelöst, sodass nie eine Seite eines anderen Buchs erscheint.
-        let raw = activeBookId.flatMap { EditorBridge.lastOpenPageId(forBook: $0) }
-            ?? UserDefaults.standard.string(forKey: EditorBridge.lastOpenPageKey)
+        let raw = activeBookId.flatMap { EditorBridge.lastOpenPageId(forBook: $0, defaults: defaults) }
+            ?? defaults.string(forKey: EditorBridge.lastOpenPageKey)
         guard let raw, let id = Int(raw) else { return nil }
         return pages.first { $0.id == id }
     }
@@ -188,6 +203,7 @@ final class LibraryStore: ObservableObject {
     /// verschobene Seite eines anderen Buchs erscheint. Speist die Gruppe „Zuletzt
     /// geöffnet" ganz oben im Seiten-Picker. Leer, solange nichts geöffnet wurde.
     func recentPageRows(limit: Int = EditorBridge.recentPagesLimit) -> [PagePickerRow] {
+        _ = openPageId   // s. lastOpenPageRow
         guard let bookId = activeBookId else { return [] }
         let ids = EditorBridge.recentPageIds(forBook: bookId, defaults: defaults)
         let rows = ids.compactMap { raw -> PagePickerRow? in
@@ -215,7 +231,7 @@ final class LibraryStore: ObservableObject {
                 selectBook(first.id)
             }
         } catch {
-            lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            lastError = error.userMessage
             log.error("Bücher laden fehlgeschlagen: \(self.lastError ?? "?", privacy: .public)")
         }
     }
@@ -231,6 +247,7 @@ final class LibraryStore: ObservableObject {
     func selectBook(_ id: Int) {
         guard id != activeBookId else { return }
         let isSwitch = activeBookId != nil
+        if !isSwitchingBook { switchOrigin = activeBookId }
         activeBookId = id
         defaults.set(id, forKey: defaultsKey)
         guard isSwitch else {
@@ -249,7 +266,17 @@ final class LibraryStore: ObservableObject {
         // Seitenliste den Picker des neuen Buchs wieder öffnen.
         isSwitchingBook = true
         Task {
-            await bridge.closePage()
+            let closed = await bridge.closePage()
+            // Offene Seite liess sich nicht sichern → beim alten Buch bleiben,
+            // damit Toolbar und Schreibfläche dasselbe zeigen (Banner: `saveError`).
+            if !closed, activeBookId == id, let origin = switchOrigin {
+                activeBookId = origin
+                defaults.set(origin, forKey: defaultsKey)
+                adoptEditorPageState()
+                await refreshPages()
+                isSwitchingBook = false
+                return
+            }
             await refreshPages()
             // Zwischenzeitlich schon das nächste Buch gewählt (A→B→C bei langsamem
             // Netz)? Dann gehört der Abschluss dem jüngsten Wechsel — sonst öffnete
@@ -289,7 +316,7 @@ final class LibraryStore: ObservableObject {
             // Picker fälschlich „keine Seiten“ zeigen → den Fehler vermerken,
             // damit der Leerzustand den wahren Grund (Verbindung) nennt.
             lastError = pages.isEmpty
-                ? ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+                ? error.userMessage
                 : nil
         }
         // Zählwerte + Outbox-Zustand passend zur frischen Liste nachziehen. Läuft
@@ -320,8 +347,8 @@ final class LibraryStore: ObservableObject {
         // Outbox ist buch-übergreifend; auf die Seiten des Buchs zu filtern wäre
         // ein zweiter Store-Roundtrip ohne Nutzen — der Picker fragt nur nach IDs,
         // die er ohnehin anzeigt.
-        let pending = (try? await store.pendingOutbox()) ?? []
-        unsavedPageIds = Set(pending.compactMap { Int($0.pageId) })
+        let pending = (try? await store.pendingPageIds()) ?? []
+        unsavedPageIds = Set(pending.compactMap { Int($0) })
     }
 
     /// Mindestlänge einer Volltextsuche. Ein einzelnes Zeichen zöge das halbe Buch
@@ -362,6 +389,7 @@ final class LibraryStore: ObservableObject {
         // Der ⌘Z/⌘⇧Z-Hinweis gehört zur bisherigen Seite: ihre Historie endet mit
         // dem Wechsel (setPage), ⌘⇧Z täte auf der neuen Seite nichts.
         if previous != row.id { dismissHistoryNotice() }
+        dismissUnavailableNotice()
         openPageId = row.id   // sofortige Toolbar-Anzeige; editorState bestätigt später
         openPageDirty = false // frisch geöffnete Seite ist sauber
         Task {
@@ -375,6 +403,28 @@ final class LibraryStore: ObservableObject {
                 if openPageId == row.id { openPageId = previous }
             }
         }
+    }
+
+    /// Der Editor hat das Öffnen abgelehnt und zeigt weiter die bisherige Seite →
+    /// die optimistische Anzeige zurücknehmen. Bei `save` steht der Grund schon im
+    /// Save-Fehler-Banner.
+    private func handleOpenRefused(pageId: String, reason: OpenRefusal) {
+        guard openPageId.map(String.init) == pageId else { return }   // Auswahl ist schon weiter
+        let row = pages.first { String($0.id) == pageId }
+        adoptEditorPageState()
+        if reason == .unavailable {
+            unavailablePageName = row?.name ?? t("page.unavailable.fallbackName")
+        }
+    }
+
+    /// Optimistische Anzeige verwerfen: zeigen, was der Editor wirklich offen hat.
+    private func adoptEditorPageState() {
+        openPageId = bridge.openPageId.flatMap(Int.init)
+        openPageDirty = bridge.openPageId.map(bridge.isDirty) ?? false
+    }
+
+    func dismissUnavailableNotice() {
+        if unavailablePageName != nil { unavailablePageName = nil }
     }
 
     /// Tastatur-Fokus zurück in die Schreibfläche (nach dem Schliessen des
@@ -393,17 +443,40 @@ final class LibraryStore: ObservableObject {
         if openPageId == id { closePage() }
     }
 
+    /// Wie `forgetDeletedPage`, aber ohne zu schliessen: der Aufrufer wechselt
+    /// danach selbst (`leaveDeletedPage`) — ein Schliessen öffnete den Picker.
+    func discardLateSaves(forDeletedPage pageId: String) {
+        bridge.markPageDeleted(pageId)
+    }
+
+    /// Gegenstück, wenn das Löschen doch scheiterte.
+    func acceptSaves(forPage pageId: String) {
+        bridge.unmarkPageDeleted(pageId)
+    }
+
+    /// Nach der Auflösung eines „am Server gelöscht"-Konflikts: den Nachfolger
+    /// öffnen, sonst den gelöschten Abschnitt schliessen, falls er offen ist.
+    func leaveDeletedPage(_ pageId: String, openInstead newId: Int?) {
+        if let newId, let row = pages.first(where: { $0.id == newId }) {
+            openPage(row)
+        } else if openPageId.map(String.init) == pageId {
+            closePage()
+        }
+    }
+
     /// Schliesst die offene Seite (Toolbar-Aktion „Seite schliessen"). Die WebView
     /// sichert lokal (local-first), leert die Schreibfläche und zeigt die ruhige
     /// Leerfläche; danach öffnen wir den Picker, damit der Nutzer direkt die
-    /// nächste Seite wählen kann. Kein Datenverlust — der Stand wurde vor dem
-    /// Leeren gespeichert.
+    /// nächste Seite wählen kann. Schlägt das Sichern fehl, bleibt die Seite offen.
     func closePage() {
         guard openPageId != nil else { return }
         dismissHistoryNotice()    // der Hinweis gehört zur geschlossenen Seite
         openPageId = nil          // Toolbar sofort leeren
         Task {
-            await bridge.closePage()
+            guard await bridge.closePage() else {
+                if openPageId == nil { adoptEditorPageState() }
+                return
+            }
             pickerOpenRequest &+= 1
         }
     }
@@ -466,7 +539,7 @@ final class LibraryStore: ObservableObject {
         historyNotice = notice
         noticeTask?.cancel()
         noticeTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(Self.noticeSeconds * 1_000_000_000))
+            try? await Task.sleep(for: Self.noticeDuration)
             guard !Task.isCancelled else { return }
             guard let self, self.historyNotice?.id == notice.id else { return }
             self.historyNotice = nil
@@ -495,6 +568,7 @@ final class LibraryStore: ObservableObject {
         openPageDirty = false
         lastError = nil
         saveError = nil
+        dismissUnavailableNotice()
         dismissHistoryNotice()
         let saved = defaults.integer(forKey: defaultsKey)
         activeBookId = saved == 0 ? nil : saved

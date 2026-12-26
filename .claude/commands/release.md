@@ -2,7 +2,7 @@
 description: Version bumpen, builden, committen + veröffentlichen — als App-Store-Paket (Default) und/oder als notarisiertes .dmg (GitHub-Release inkl. Sparkle-Appcast)
 ---
 
-Führe den kompletten Release-Workflow für **schreibwerkstatt-focuseditor** (nativer macOS-Client) aus. Dieser Command ist die **gezielte Freigabe** des Users — wenn er aufgerufen wird, den ganzen Ablauf ohne weitere Rückfrage durchziehen (außer ein Build-/Notarisierungs-Schritt schlägt fehl, dann stoppen und melden).
+Führe den kompletten Release-Workflow für **schreibwerkstatt-focuseditor** (nativer macOS-Client) aus. Dieser Command ist die **gezielte Freigabe** des Users — wenn er aufgerufen wird, den ganzen Ablauf ohne weitere Rückfrage durchziehen — mit zwei Ausnahmen: ein Build-/Notarisierungs-Schritt schlägt fehl (stoppen und melden), oder der Review in Schritt 1 bringt einen grösseren Befund (mit Optionen fragen).
 
 ## Argumente (`$ARGUMENTS`, Reihenfolge egal, beide optional)
 
@@ -35,6 +35,27 @@ Bei `beide`: erst 7 + 8, dann 9 (kein Schritt 10 — der Release aus 8 trägt di
 Schritte:
 
 1. **Stand prüfen:** `git status` + `git diff --stat` (und ggf. `git log --oneline <letzter-tag>..HEAD`) ansehen, damit die Commit-Message + Release-Notes die Änderungen korrekt beschreiben. Aktuelle Version aus [Version.xcconfig](Version.xcconfig) lesen (`MARKETING_VERSION` + `CURRENT_PROJECT_VERSION`).
+
+   **Danach kritischer Review durch einen Prüf-Agenten (Pflicht, vor dem Bump)** — so laufen alle Korrekturen noch durch Build und Tests:
+
+   - **Starten:** einen frischen Agenten über das Agent-Tool (`general-purpose`, kein `fork`: er soll unvoreingenommen lesen), **ohne** `isolation: "worktree"` — ein eigener Worktree enthielte die uncommitteten Änderungen nicht. Auf das Ergebnis warten, vorher nichts bumpen oder committen.
+   - **Umfang:** alles, was dieser Release ausliefert: `git diff <letzter-tag>` (Commits seit dem Tag plus uncommittete Änderungen) **und** die ungetrackten Dateien aus `git status --porcelain -uall`, denn Schritt 6 committet mit `git add -A`. Ist beides leer, entfällt der Review.
+   - **Auftrag:** nur lesen, nichts ändern, kein `xcodebuild` (das läuft in Schritt 3 und 4). Den umgebenden Code mitlesen, nicht nur die Hunks, und jeden Verdacht am Code belegen. Suchen nach:
+     - Datenverlust: Ausstiegswege ohne Draft-Flush, Überschreiben ohne Merge, Outbox/`serverBaseISO`, gestrippte oder doppelte `data-bid`
+     - Logik-, Nebenläufigkeits- und Isolationsfehlern (Swift 6), Fehlerpfaden, Offline-Verhalten
+     - Verstössen gegen die „Harten Regeln" in [CLAUDE.md](CLAUDE.md) (Bridge, `#if SPARKLE`, Plist-Parität, Lokalisierung, Kürzel-Katalog)
+     - Dingen, die nicht in das **öffentliche** Repo gehören: Tokens (`swd_…`), Zugangsdaten, private Hosts, Debug-Reste, versehentlich liegengebliebene Dateien. Ein gefundenes Token nie im Klartext ausgeben.
+     - Doku in CLAUDE.md/ARCHITECTURE.md, die dem Code widerspricht
+   - **Rückgabe:** je Befund Datei:Zeile, konkretes Fehlerszenario, Korrekturvorschlag und Einstufung klein/gross, schwerster zuerst. Keine Stilfragen. „Keine Befunde" ist ein gültiges Ergebnis.
+
+   **Befunde abarbeiten** (macht die Hauptsitzung, nicht der Agent): jeden zuerst selbst am Code nachprüfen, Fehlalarme mit einem Satz Begründung verwerfen.
+
+   - **Klein → sofort umsetzen**, ohne Rückfrage, bevor es weitergeht. Klein heisst: eindeutig richtige Lösung, örtlich begrenzt, ändert kein gewolltes Verhalten.
+   - **Gross → mit `AskUserQuestion` fragen.** Gross heisst: mehrere vertretbare Lösungen, Eingriff in Sync, Merge, Speicher-Schema, Auth oder Bridge-Vertrag, sichtbare Verhaltensänderung, Umbau über mehrere Dateien oder eine nötige Änderung am Server-Repo. **Im Zweifel gross.** Die Frage nennt Befund und Folge für den Nutzer und bietet 2–4 konkrete Optionen, die empfohlene zuerst — in der Regel: jetzt beheben (je Lösungsweg eine Option), bewusst so ausliefern, Release abbrechen. Mehrere grosse Befunde gebündelt fragen. Ohne Antwort nicht weitermachen.
+   - Wurde ein grosser Befund behoben, prüft der Agent **einmal** nach, nur den Korrektur-Diff. Kleine Korrekturen brauchen das nicht, Build und Tests decken sie ab.
+   - Scheitert der Agent, einmal neu starten; scheitert er wieder, stoppen und melden. Den Review nie still überspringen.
+
+   Vor dem Weitermachen kurz ausgeben: was umgesetzt, was entschieden, was verworfen wurde.
 2. **Bumpen (nur in [Version.xcconfig](Version.xcconfig) — SSoT, nie woanders hartcodieren):** `MARKETING_VERSION` nach SemVer anheben (Höhe s.o.) **und** `CURRENT_PROJECT_VERSION` um genau 1 erhöhen. Beide Felder gemeinsam. Diese Versionsnummern stehen für CFBundleShortVersionString, den GitHub-Tag `v<…>`, den .dmg-Dateinamen und die Sparkle-Update-Erkennung.
 3. **Debug-Build verifizieren (Pflicht):**
    ```bash
@@ -50,11 +71,15 @@ Schritte:
 4. **Test-Suite (Pflicht):**
    ```bash
    set -a; . scripts/demo.env; set +a
+   demo() { curl -fsS -m 20 -H "Authorization: Bearer $DEMO_DEVICE_TOKEN" "$DEMO_BASE_URL$1"; }
+   BOOK=$(demo /content/books | jq -r '(if type=="array" then . else (.books // .data) end) | map(select((.name // .title) == "Beispiel: Die Verwandlung"))[0] | (.id // .book_id)')
+   PAGE=$(demo "/content/books/$BOOK/sync?limit=1" | jq -r '.pages[0].page_id')
+   echo "Buch $BOOK, Abschnitt $PAGE"   # beide müssen Zahlen sein
    TEST_RUNNER_SW_E2E_BASE="$DEMO_BASE_URL" TEST_RUNNER_SW_E2E_TOKEN="$DEMO_DEVICE_TOKEN" \
-   TEST_RUNNER_SW_E2E_BOOK=1000001 TEST_RUNNER_SW_E2E_PAGE=1000001 \
+   TEST_RUNNER_SW_E2E_BOOK="$BOOK" TEST_RUNNER_SW_E2E_PAGE="$PAGE" \
    xcodebuild -scheme schreibwerkstatt-focuseditor -configuration Debug test -quiet
    ```
-   Die ganze Suite, die `SyncIntegrationTests` gegen die **Demo-Instanz** (`TEST_RUNNER_*` überschreibt die `localhost`-Werte aus dem Scheme; Buch 1000001 = „Beispiel: Die Verwandlung"). Die Integrationstests lesen dort nur — der Push-/409-Test legt sich einen eigenen Wegwerf-Abschnitt an und löscht ihn wieder, der App-Review sieht nichts davon. Das Token nie ausgeben (Output ggf. durch `sed -E 's/swd_[0-9a-f]+/swd_<x>/g'` ziehen). Ist die Demo nicht erreichbar, scheitern genau diese 5 Tests mit einem Netzfehler — das melden, nicht als Code-Regress werten. Alles andere muss grün sein — ein roter Test stoppt den Release. Bewusst die volle Suite statt nur der Guards: der Stop-Hook fährt sie zwar auch, aber erst am Rundenende, also **nach** Commit, Push und Upload. Besonders wichtig sind dabei:
+   Die ganze Suite, die `SyncIntegrationTests` gegen die **Demo-Instanz** (`TEST_RUNNER_*` überschreibt die `localhost`-Werte aus dem Scheme; die IDs ändern sich, sobald die Demo neu befüllt wird, darum live über den Buchnamen „Beispiel: Die Verwandlung" ermittelt). Die Integrationstests lesen dort nur — der Push-/409-Test legt sich einen eigenen Wegwerf-Abschnitt an und löscht ihn wieder, der App-Review sieht nichts davon. Das Token nie ausgeben (Output ggf. durch `sed -E 's/swd_[0-9a-f]+/swd_<x>/g'` ziehen). Ist die Demo nicht erreichbar, scheitern genau diese 5 Tests mit einem Netzfehler — das melden, nicht als Code-Regress werten. Alles andere muss grün sein — ein roter Test stoppt den Release. Bewusst die volle Suite statt nur der Guards: der Stop-Hook fährt sie zwar auch, aber erst am Rundenende, also **nach** Commit, Push und Upload. Besonders wichtig sind dabei:
    - `ContractFixtureTests` rot → der Server liefert etwas anders, als die App liest (`contract/CHANGELOG.md` lesen, DTO anpassen, nie die Fixture).
    - `WebAssetsSyntaxTests` rot → Syntaxfehler im JS-Glue; die App bliebe in der WKWebView still tot.
    - `LocalizationCatalogTests` / `ShortcutCatalogTests` rot → Katalog einseitig gepflegt bzw. ein Menü-Kürzel verdeckt ein Editor-Kürzel.
@@ -105,4 +130,4 @@ Schritte:
 
 **Tastaturkürzel-/Lokalisierungs-Pflichten** (CLAUDE.md): Wurde im Release-Diff ein Shortcut oder ein UI-String berührt, vor dem Commit prüfen, dass [ShortcutsHelpView.swift](schreibwerkstatt-focuseditor/ShortcutsHelpView.swift) bzw. die Kataloge [mac-de.json](schreibwerkstatt-focuseditor/Localization/mac-de.json)/[mac-en.json](schreibwerkstatt-focuseditor/Localization/mac-en.json) mitgezogen wurden.
 
-Am Ende: knappe Zusammenfassung mit der neuen Version (Marketing + Build), Commit-Hash und — je nach Kanal — Release-URL und/oder Pfad zum `.pkg` samt der noch offenen manuellen Schritte in App Store Connect. Beim Default-Kanal `appstore` zusätzlich der Satz, dass die DMG-/Sparkle-Nutzer diese Version **nicht** erhalten.
+Am Ende: knappe Zusammenfassung mit der neuen Version (Marketing + Build), Commit-Hash, Review-Ergebnis (behobene und bewusst ausgelieferte Befunde) und — je nach Kanal — Release-URL und/oder Pfad zum `.pkg` samt der noch offenen manuellen Schritte in App Store Connect. Beim Default-Kanal `appstore` zusätzlich der Satz, dass die DMG-/Sparkle-Nutzer diese Version **nicht** erhalten.

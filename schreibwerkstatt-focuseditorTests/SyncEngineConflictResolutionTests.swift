@@ -81,6 +81,7 @@ final class SyncEngineConflictResolutionTests: XCTestCase {
     override func tearDown() {
         engines.forEach { $0.stateStore.flushForTesting() }
         engines = []
+        goneEditor = nil
         try? FileManager.default.removeItem(
             at: AppSupport.serverDir().appendingPathComponent("syncstate.json"))
         MockURLProtocol.handler = nil
@@ -111,7 +112,7 @@ final class SyncEngineConflictResolutionTests: XCTestCase {
         engine.editor = editor
         engines.append(engine)
         engine.stateStore.mutate { $0 = SyncState() }
-        engine.stateStore.mutate { $0.serverBaseISO["5"] = baseISO }
+        store.isos["5"] = baseISO
         await engine.recordConflict(pageId: "5", serverUpdatedAt: serverISO, serverEditorName: "Laptop")
 
         let serverJSON = try JSONSerialization.data(withJSONObject:
@@ -130,6 +131,170 @@ final class SyncEngineConflictResolutionTests: XCTestCase {
         }
     }
 
+    // MARK: Am Server gelöscht (404)
+
+    /// Die Engine hält ihren Editor nur schwach.
+    private var goneEditor: BlockMergeEditor?
+
+    private func makeGoneEngine() async throws -> (SyncEngine, FakeStore) {
+        let editor = BlockMergeEditor()
+        goneEditor = editor
+        let (engine, store) = try await makeEngine(local: Self.page("A lokal", "B", "C"), server: base,
+                                                   editor: editor)
+        store.pages["5"]?.pageName = "Szene"
+        store.pages["5"]?.chapterId = 9
+        let gone = [Stub(status: 404, json: #"{"error_code":"PAGE_NOT_FOUND"}"#)]
+        router.on("GET", "/content/pages/5", gone)
+        router.on("PUT", "/content/pages/5", gone)
+        return (engine, store)
+    }
+
+    func testGonePageIsReportedAndConflictStaysUntilDecided() async throws {
+        let (engine, store) = try await makeGoneEngine()
+
+        let load = await engine.conflictContents(pageId: "5")
+        XCTAssertEqual(load, .serverGone(localHtml: Self.page("A lokal", "B", "C")))
+        await engine.resolveConflict(pageId: "5", keepLocal: true)
+
+        XCTAssertEqual(engine.conflicts.map(\.pageId), ["5"], "nicht nur die Anzeige entfernen")
+        XCTAssertNotNil(store.outbox["5"], "lokaler Text bleibt")
+    }
+
+    func testRecreateGonePageMovesTextToNewSection() async throws {
+        let (engine, store) = try await makeGoneEngine()
+        let html = Self.page("A lokal", "B", "C")
+        let json = try JSONSerialization.data(withJSONObject:
+            ["id": 77, "updated_at": pushedISO, "name": "Szene", "html": html, "book_id": 1])
+        // Das Kapitel gibt es auch nicht mehr → zweiter Versuch auf Buchebene.
+        router.on("POST", "/content/pages", [Stub(status: 400, json: #"{"error_code":"CHAPTER_NOT_IN_BOOK"}"#),
+                                             Stub(status: 200, json: String(decoding: json, as: UTF8.self))])
+        var removed: [String] = []
+
+        let newId = try await engine.recreateGonePage(pageId: "5", fallbackBookId: nil) { removed.append($0) }
+
+        XCTAssertEqual(newId, 77)
+        XCTAssertEqual(removed, ["5"])
+        let body = try XCTUnwrap(router.sentBodies("POST", "/content/pages").last)
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(sent["html"] as? String, html)
+        XCTAssertNil(sent["chapter_id"])
+        XCTAssertEqual(store.pages["77"]?.html, html)
+        XCTAssertEqual(store.isos["77"], pushedISO)
+        XCTAssertNil(store.pages["5"])
+        XCTAssertNil(store.outbox["5"])
+        XCTAssertTrue(engine.conflicts.isEmpty)
+        try await engine.pushOutbox()
+        XCTAssertTrue(engine.conflicts.isEmpty, "der Konflikt kommt nicht zurück")
+    }
+
+    func testFailedRecreateKeepsLocalText() async throws {
+        let (engine, store) = try await makeGoneEngine()
+        router.on("POST", "/content/pages", [Stub(status: 403, json: "{}")])
+
+        do {
+            _ = try await engine.recreateGonePage(pageId: "5", fallbackBookId: nil) { _ in
+                XCTFail("vor dem Erfolg wird nichts entfernt")
+            }
+            XCTFail("muss werfen")
+        } catch {}
+
+        XCTAssertEqual(store.outbox["5"]?.html, Self.page("A lokal", "B", "C"))
+        XCTAssertEqual(engine.conflicts.map(\.pageId), ["5"])
+    }
+
+    func testDiscardGonePageRemovesEverything() async throws {
+        let (engine, store) = try await makeGoneEngine()
+        try await engine.discardGonePage(pageId: "5")
+        XCTAssertNil(store.pages["5"])
+        XCTAssertNil(store.outbox["5"])
+        XCTAssertTrue(engine.conflicts.isEmpty)
+    }
+
+    // MARK: Frühere Fassung wiederherstellen (Stempel + 409)
+
+    private func makeRestoreEngine() async throws -> (SyncEngine, FakeStore) {
+        let editor = BlockMergeEditor()
+        goneEditor = editor
+        let (engine, store) = try await makeEngine(local: base, server: base, editor: editor)
+        engine.clearConflict(pageId: "5")
+        store.outbox["5"] = nil
+        return (engine, store)
+    }
+
+    func testRestoreStampFollowsOwnPush() async throws {
+        let (engine, store) = try await makeRestoreEngine()
+        let stamp = await engine.prepareRestore(pageId: "5") {
+            _ = try? await store.save(id: "5", html: Self.page("A'", "B", "C"), baseUpdatedAt: nil)
+        }
+        XCTAssertEqual(pushes().count, 1)
+        XCTAssertEqual(stamp, pushedISO, "eigener Push ist kein fremder Stand")
+    }
+
+    func testRestoreStampStaysOldWhenForeignChangeArrives() async throws {
+        let (engine, store) = try await makeRestoreEngine()
+        let stamp = await engine.prepareRestore(pageId: "5") {
+            // Der Durchlauf holt eine fremde Änderung herein.
+            store.ancestors["5"] = Self.page("A''", "B", "C")
+            store.isos["5"] = serverISO
+        }
+        XCTAssertEqual(stamp, baseISO, "nie gesehen → alter Stempel, Server meldet 409")
+    }
+
+    func testRestoreStampStaysOldAfterMergeWithForeignChange() async throws {
+        let (engine, store) = try await makeRestoreEngine()
+        let server = try JSONSerialization.data(withJSONObject:
+            ["id": 5, "updated_at": serverISO, "html": Self.page("A", "B", "C fremd")])
+        router.on("GET", "/content/pages/5", [Stub(status: 200, json: String(decoding: server, as: UTF8.self))])
+        router.on("PUT", "/content/pages/5", [Stub(status: 409, json: #"{"error_code":"PAGE_CONFLICT"}"#),
+                                              Stub(status: 200, json: #"{"id":5,"updated_at":"\#(pushedISO)"}"#)])
+        let stamp = await engine.prepareRestore(pageId: "5") {
+            _ = try? await store.save(id: "5", html: Self.page("A'", "B", "C"), baseUpdatedAt: nil)
+        }
+        XCTAssertEqual(store.pages["5"]?.html, Self.page("A'", "B", "C fremd"))
+        XCTAssertEqual(stamp, baseISO)
+    }
+
+    func testRestoreConflictAsksAndForceOmitsStamp() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(tokenProvider: { "swd_test" }, session: URLSession(configuration: cfg))
+        let revisions = PageRevisionStore(api: api) { _ in self.baseISO }
+        router.on("GET", "/content/pages/5/revisions", [Stub(status: 200, json: #"{"revisions":[]}"#)])
+        let path = "/content/pages/5/revisions/2/restore"
+        router.on("POST", path, [Stub(status: 409, json: #"{"error_code":"PAGE_CONFLICT"}"#),
+                                 Stub(status: 200, json: #"{"ok":true}"#)])
+        await revisions.load(pageId: 5)
+
+        let first = await revisions.restore(revisionId: 2)
+        XCTAssertEqual(first, .conflict)
+        XCTAssertEqual(revisions.phase, .loaded, "Liste bleibt stehen")
+        let second = await revisions.restore(revisionId: 2, force: true)
+        XCTAssertEqual(second, .restored)
+
+        let bodies = router.sentBodies("POST", path).map { String(decoding: $0, as: UTF8.self) }
+        XCTAssertEqual(bodies.filter { $0.contains(baseISO) }.count, 1, "erzwungen = ohne Stempel")
+    }
+
+    func testRestoreIsBlockedWhenPrepareUncoversConflict() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(tokenProvider: { "swd_test" }, session: URLSession(configuration: cfg))
+        var conflicted = false
+        let revisions = PageRevisionStore(api: api, prepare: { _ in conflicted = true; return nil },
+                                          hasOpenConflict: { _ in conflicted })
+        router.on("GET", "/content/pages/5/revisions", [Stub(status: 200, json: #"{"revisions":[]}"#)])
+        let path = "/content/pages/5/revisions/2/restore"
+        router.on("POST", path, [Stub(status: 200, json: "unberührt"), Stub(status: 200, json: #"{"ok":true}"#)])
+        await revisions.load(pageId: 5)
+
+        for force in [false, true] {
+            let outcome = await revisions.restore(revisionId: 2, force: force)
+            XCTAssertEqual(outcome, .syncConflict)
+        }
+        XCTAssertEqual(router.next(method: "POST", path: path)?.json, "unberührt", "kein Restore-Request")
+        XCTAssertEqual(revisions.phase, .loaded)
+    }
+
     // MARK: „Mein Stand"
 
     func testKeepLocalKeepsServerOnlyChanges() async throws {
@@ -145,7 +310,7 @@ final class SyncEngineConflictResolutionTests: XCTestCase {
         let ancestor = try await store.serverBaseHtml(id: "5")
         XCTAssertEqual(ancestor, expected, "Basis = tatsächlich gepushtes HTML")
         XCTAssertEqual(store.pages["5"]?.html, expected, "Spiegel trägt den gepushten Stand")
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["5"], pushedISO)
+        XCTAssertEqual(store.isos["5"], pushedISO)
         let pending = try await store.pendingOutbox()
         XCTAssertTrue(pending.isEmpty)
         XCTAssertTrue(engine.conflicts.isEmpty)
@@ -174,7 +339,7 @@ final class SyncEngineConflictResolutionTests: XCTestCase {
 
         let ancestor = try await store.serverBaseHtml(id: "5")
         XCTAssertEqual(ancestor, local, "Editor trägt noch den lokalen Stand → er ist der Ancestor")
-        XCTAssertEqual(engine.stateStore.state.serverBaseISO["5"], serverISO,
+        XCTAssertEqual(store.isos["5"], serverISO,
                        "ISO-Basis bleibt alt → nächster Push merged per 409")
         XCTAssertTrue(engine.conflicts.isEmpty)
     }
